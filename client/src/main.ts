@@ -519,7 +519,7 @@ function start(me: User) {
     name:(id)=>{const u=userById(id);return u?uname(u):'Пользователь '+id;}, esc, icon:(n,s)=>ic(n as keyof typeof ICON,s), toast,
     server:()=>S.server, token:()=>S.token, upload:uploadFile,
     onRead:(key)=>{S.unread.delete(key);renderFriends();} });
-  initApps({ api, esc, server: () => S.server, token: () => S.token, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
+  initApps({ api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
     if (verityOpen() || !conv()) return false;
     const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
     if (!ta) return false;
