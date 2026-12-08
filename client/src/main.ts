@@ -255,6 +255,7 @@ const ICON = {
   chevronDown: 'M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z',
   chevronUp: 'M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z',
   more: 'M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
+  reply: 'M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z',
   eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
   eyeOff: 'M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z',
   search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
@@ -518,7 +519,7 @@ function start(me: User) {
     name:(id)=>{const u=userById(id);return u?uname(u):'Пользователь '+id;}, esc, icon:(n,s)=>ic(n as keyof typeof ICON,s), toast,
     server:()=>S.server, token:()=>S.token, upload:uploadFile,
     onRead:(key)=>{S.unread.delete(key);renderFriends();} });
-  initApps({ api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
+  initApps({ api, esc, server: () => S.server, token: () => S.token, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
     if (verityOpen() || !conv()) return false;
     const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
     if (!ta) return false;
@@ -1611,10 +1612,21 @@ function renderMessages() {
       prev = null;
       continue;
     }
-    const del = messageTools(m) + (m.sender === me.id ? `<button class="msg-del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех">${ic('trash', 18)}</button>` : '');
+    const del = messageTools(m);
     const link = m.text ? imageLink(m.text) : '';
-    const text = replyMarkup(m) + (link ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
-      : (m.text ? appCard(m.text) || `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}</p>` + linkCards(m.text) : '') + (m.file ? renderAtt(m.file) : '')) + receiptMarkup(m);
+    const receipt = receiptMarkup(m);
+    const card = !link && m.text ? appCard(m.text) : '';
+    const lcards = !link && m.text && !card ? linkCards(m.text) : '';
+    const trailing = link
+      ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
+      : (card || lcards) + (m.file ? renderAtt(m.file) : '');
+    const para = !link && m.text && !card
+      ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}${!trailing ? receipt : ''}</p>`
+      : '';
+    const tail = trailing
+      ? (receipt ? `<div class="msg-media-row"><div class="msg-media-content">${trailing}</div>${receipt}</div>` : trailing)
+      : (!para && receipt ? receipt : '');
+    const text = replyMarkup(m) + para + tail;
     // подряд идущие сообщения одного автора в пределах 7 минут — одной группой, как в Discord
     if (prev && prev.sender === m.sender && m.created - prev.created < 7 * 60e3 && sameDay(prev.created, m.created)) {
       html += `<div class="msg cont" data-mid="${m.id}">${del}<time>${new Date(m.created).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}</time>${text}</div>`;

@@ -123,8 +123,8 @@
 :root[data-theme="vice-city"] .composer:focus-within { border-color: var(--vice-pink); }
 
 :root[data-theme="vice-city"] :is(.btn.sec, .pf-btn:not(.red), .rbtn, .frow:hover .rbtn, .tile,
-  .call-preview-user, .call-top .tag, .pop-menu, .msg-del) { background: var(--card); }
-:root[data-theme="vice-city"] :is(.btn.sec:hover, .pf-btn:not(.red):hover, .rbtn:hover, .msg-del:hover) { background: var(--card-hi); }
+  .call-preview-user, .call-top .tag, .pop-menu, .msg-tools) { background: var(--card); }
+:root[data-theme="vice-city"] :is(.btn.sec:hover, .pf-btn:not(.red):hover, .rbtn:hover) { background: var(--card-hi); }
 :root[data-theme="vice-city"] :is(#call, .call-preview, .pop-sub, .ac) { background: var(--pop); }
 :root[data-theme="vice-city"] #call { --ring: var(--pop); }
 :root[data-theme="vice-city"] .call-top .tag { color: var(--vice-pink); }

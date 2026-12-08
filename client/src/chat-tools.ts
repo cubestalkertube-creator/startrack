@@ -27,18 +27,20 @@ export function replyMarkup(m:Message) {
   const r=m.reply;
   return r ? `<button type="button" class="msg-quote" data-reply-target="${r.id}" title="Перейти к сообщению">↳ <b>${O.esc(r.deleted ? '' : r.sender ? O.name(r.sender) || r.name || '' : r.name || '')}</b><span>${O.esc(r.text.slice(0,180))}</span></button>` : '';
 }
+const RECEIPT_SVG = '<svg class="msg-check" width="16" height="12" viewBox="0 0 18 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 6.5L5 10L11.5 2.5"/><path class="c2" d="M8.6 8.8L9.8 10L16.3 2.5"/></svg>';
 export function messageTools(m:Message) {
-  return `<div class="msg-tools"><button type="button" data-msg-action="reply" title="Ответить" aria-label="Ответить">↩</button><button type="button" data-msg-action="menu" title="Действия с сообщением" aria-label="Действия с сообщением">⋯</button></div>`;
+  const del = m.sender===O.me() ? `<button type="button" class="msg-del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех" aria-label="Удалить у всех">${O.icon('trash',18)}</button>` : '';
+  return `<div class="msg-tools"><button type="button" data-msg-action="reply" title="Ответить" aria-label="Ответить">${O.icon('reply',18)}</button><button type="button" data-msg-action="menu" title="Действия с сообщением" aria-label="Действия с сообщением">${O.icon('more',18)}</button>${del}</div>`;
 }
 export function receiptMarkup(m:Message) {
-  return m.sender===O.me() ? `<span class="msg-receipt" data-read-id="${m.id}" aria-label="Отправлено" title="Отправлено">✓</span>` : '';
+  return m.sender===O.me() ? `<span class="msg-receipt" data-read-id="${m.id}" aria-label="Отправлено" title="Отправлено">${RECEIPT_SVG}</span>` : '';
 }
 export function drawReceipts() {
   const c=O.conv(); if(!c) return;
   document.querySelectorAll<HTMLElement>('[data-read-id]').forEach(el=>{
     const ids=[...(reads.get(c.key) || [])].filter(([uid,last])=>uid!==O.me() && last>=Number(el.dataset.readId)).map(([uid])=>uid);
     const label=ids.length ? `Прочитано: ${ids.map(O.name).join(', ')}` : 'Отправлено, ещё не прочитано';
-    el.textContent=ids.length ? '✓✓' : '✓'; el.title=label; el.setAttribute('aria-label',label); el.classList.toggle('read',!!ids.length);
+    el.title=label; el.setAttribute('aria-label',label); el.classList.toggle('read',!!ids.length);
   });
 }
 export function readEvent(e:{user:number;id:number;group?:number;a:number;b:number}) {
@@ -83,7 +85,7 @@ function menu(m:Message,x:number,y:number) {
   document.querySelector('.message-menu')?.remove();
   const el=document.createElement('div');el.className='t-menu message-menu';el.setAttribute('role','menu');
   const selected=window.getSelection()?.toString() || '';
-  el.innerHTML=`<button data-m="reply" role="menuitem">↩ Ответить</button><button data-m="copy" role="menuitem">Копировать ${selected?'выделенное':'текст'}</button><button data-m="select" role="menuitem">Выделить сообщение</button>${m.sender===O.me()?`<button data-act="delmsg" data-id="${m.id}" class="danger" role="menuitem">Удалить у всех</button>`:''}`;
+  el.innerHTML=`<button data-m="reply" role="menuitem">${O.icon('reply',16)} Ответить</button><button data-m="copy" role="menuitem">Копировать ${selected?'выделенное':'текст'}</button><button data-m="select" role="menuitem">Выделить сообщение</button>${m.sender===O.me()?`<button data-act="delmsg" data-id="${m.id}" class="danger" role="menuitem">Удалить у всех</button>`:''}`;
   document.body.append(el);el.style.left=Math.max(8,Math.min(x,innerWidth-el.offsetWidth-8))+'px';el.style.top=Math.max(8,Math.min(y,innerHeight-el.offsetHeight-8))+'px';
   el.onclick=async e=>{
     const b=(e.target as HTMLElement).closest<HTMLElement>('button');if(!b) return;
