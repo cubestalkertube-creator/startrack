@@ -14,6 +14,7 @@ import { BUILTIN, SB_MAX_SEC, cutWav, decodeFile, playSound, preload, preview, s
 import { SFX_GROUPS, setSfxOn, setSfxOutput, setSfxVol, sfx, sfxLoop, sfxOn, sfxVol, type SfxGroup } from './sounds';
 import { aiAvatar, clearVerity, closeVerity, deleteVerityChat, initVerity, openVerity, openVerityChat, renameVerityChat, pcInfo, renderVerity, resetVerity, setPcMode, stopPranks, toggleVeritySide, verityEvent, verityFace, verityOpen, verityRow } from './verity';
 import { createSession, parseSpotify, parseYt, type Item, type WState } from './watch';
+import { CURRENT_TOS_VER, openTosModal } from './tos';
 
 // offline — так другие видят «невидимку»
 type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
@@ -21,6 +22,13 @@ type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
 type User = {
   id: number; username: string; online?: boolean; status?: Status;
   display?: string; bio?: string; pronouns?: string; custom?: string; avatar?: string; banner?: string; bcolor?: string; created?: number;
+  music?: string; music_title?: string; tos_ver?: number;
+  role?: 'owner' | 'admin' | 'member';
+  tag?: string;
+  tag_color?: string;
+  muted_until?: number;
+  is_muted?: boolean;
+  joined?: number;
   game?: Game | null;
 };
 // «Играет в …»: app — id игры в базе Discord, steam — appid, start — когда запущена, icon — ключ иконки на сервере
@@ -35,10 +43,32 @@ type FavGif = { hash: string; w: number | null; h: number | null };
 // grp — сообщение группы; kind — системное («X добавил(а) Y»); sname — ник автора (в группе)
 type Msg = {
   id: number; sender: number; recipient: number; text: string; created: number; file?: Att | null;
-  grp?: number; kind?: 'create' | 'add' | 'leave' | 'kick' | 'rename' | 'call' | null; sname?: string;
+  album?: string | null;
+  pinned_at?: number | null;
+  pinned_by?: number | null;
+  pinned_by_name?: string;
+  grp?: number;
+  kind?: 'create' | 'add' | 'leave' | 'kick' | 'ban' | 'unban' | 'rename' | 'call' | 'role' | 'tag' | 'mute' | 'unmute' | 'transfer' | 'settings' | 'pin' | null;
+  sname?: string;
+};
+export type GroupPerms = {
+  send_messages: boolean;
+  send_media: boolean;
+  add_members: boolean;
+  change_info: boolean;
+  pin_messages?: boolean;
 };
 // групповой чат: call — кто сейчас в звонке группы
-type Group = { id: number; name: string; owner: number; members: User[]; call: number[] };
+type Group = {
+  id: number;
+  name: string;
+  owner: number;
+  icon?: string;
+  description?: string;
+  perms?: GroupPerms;
+  members: User[];
+  call: number[];
+};
 // файл, который сейчас загружается на сервер; conv — беседа ('u5' — друг, 'g3' — группа)
 type Upload = { key: number; conv: string; name: string; size: number; sent: number; xhr: XMLHttpRequest; cancelled?: boolean };
 type Tab = 'online' | 'all' | 'pending' | 'add';
@@ -177,6 +207,10 @@ const S = {
   peer: null as User | null, // открытая личная беседа
   gid: 0, // открытая группа
   msgs: new Map<string, Msg[]>(), // ключ беседы ('u5' / 'g3') -> сообщения
+  hasMore: new Map<string, boolean>(), // есть ли более старые сообщения на сервере
+  loadingMore: new Set<string>(),
+  pins: new Map<string, Msg[]>(), // закреплённые сообщения по ключу беседы
+  drafts: new Map<string, string>(), // черновики в поле ввода
   unread: new Map<string, number>(), // ключ беседы -> сколько непрочитанных
   ws: null as WebSocket | null,
   tab: 'online' as Tab, // вкладка на странице «Друзья»
@@ -246,6 +280,12 @@ const ICON = {
   shield: 'M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z',
   lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
   palette: 'M12 2C6.49 2 2 6.49 2 12c0 4.41 3.59 8 8 8 .55 0 1-.45 1-1 0-.24-.09-.46-.24-.63-.16-.17-.26-.41-.26-.67 0-.55.45-1 1-1h1.5c4.14 0 7.5-3.36 7.5-7.5C20.5 5.51 16.69 2 12 2zm-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 8 6.5 8 8 8.67 8 9.5 7.33 11 6.5 11zm3-4C8.67 7 8 6.33 8 5.5S8.67 4 9.5 4s1.5.67 1.5 1.5S10.33 7 9.5 7zm5 0c-.83 0-1.5-.67-1.5-1.5S13.67 4 14.5 4s1.5.67 1.5 1.5S15.33 7 14.5 7zm3 4c-.83 0-1.5-.67-1.5-1.5S16.67 8 17.5 8s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z',
+  tag: 'M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58.55 0 1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41 0-.55-.23-1.06-.59-1.42zM5.5 7C4.67 7 4 6.33 4 5.5S4.67 4 5.5 4 7 4.67 7 5.5 6.33 7 5.5 7z',
+  ban: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z',
+  chevronLeft: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
+  chevronRight: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+  pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5v6l1 1 1-1v-6h5v-2l-2-2z',
+  mute: 'M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27l4.73 4.73H4v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73 4.27 3zM12 4L9.91 6.09 12 8.18V4z',
 };
 const ic = (n: keyof typeof ICON, s = 20) =>
   `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
@@ -281,7 +321,42 @@ function userById(id: number): User | undefined {
 const gname = (g: Group) =>
   g.name || g.members.filter((u) => u.id !== S.me?.id).map(uname).join(', ') || 'Пустая группа';
 const gavatar = (g: Group, size: number) =>
-  `<span class="av grp" style="--s:${size}px;--c:${avColor(g.id + 3)}">${ic('friends', Math.round(size * 0.6))}</span>`;
+  g.icon
+    ? `<span class="av grp" style="--s:${size}px"><img src="${esc(imgUrl(g.icon))}" alt="" draggable="false"></span>`
+    : `<span class="av grp" style="--s:${size}px;--c:${avColor(g.id + 3)}">${ic('friends', Math.round(size * 0.6))}</span>`;
+
+function myGroupRole(g: Group): 'owner' | 'admin' | 'member' {
+  if (g.owner === S.me?.id) return 'owner';
+  const m = g.members.find((u) => u.id === S.me?.id);
+  return m?.role === 'admin' ? 'admin' : 'member';
+}
+function isGroupAdmin(g: Group, uid = S.me?.id): boolean {
+  if (!uid) return false;
+  if (g.owner === uid) return true;
+  const m = g.members.find((u) => u.id === uid);
+  return m?.role === 'admin';
+}
+function isGroupMuted(g: Group, target: User | number = S.me?.id || 0): boolean {
+  const uid = typeof target === 'number' ? target : target.id;
+  if (!uid) return false;
+  const m = g.members?.find((u) => u.id === uid);
+  return !!(m && Number(m.muted_until) > Date.now());
+}
+function groupMuteRemaining(target: Group | number | undefined, uid = S.me?.id): string {
+  let until = 0;
+  if (typeof target === 'number') {
+    until = target;
+  } else if (target && typeof target === 'object') {
+    const m = target.members?.find((u) => u.id === uid);
+    until = Number(m?.muted_until) || 0;
+  }
+  if (!until || until <= Date.now()) return '';
+  const sec = Math.ceil((until - Date.now()) / 1000);
+  if (sec < 60) return `${sec} сек.`;
+  if (sec < 3600) return `${Math.ceil(sec / 60)} мин.`;
+  if (sec < 86400) return `${Math.ceil(sec / 3600)} ч.`;
+  return `${Math.ceil(sec / 86400)} дн.`;
+}
 
 // Открытая беседа: ключ для S.msgs/S.unread, адресат для запросов и имя для подсказок
 function conv() {
@@ -347,6 +422,12 @@ function renderAuth(error = '') {
       <label><span>Ник <i>*</i></span><input name="username" autocomplete="username" maxlength="32" spellcheck="false" placeholder="${reg ? '2–32 символа: буквы, цифры, _ . -' : ''}"></label>
       <label><span>Пароль <i>*</i></span><input name="password" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? 'не меньше 6 символов' : ''}"></label>
       ${reg ? '<label><span>Повторите пароль <i>*</i></span><input name="password2" type="password" autocomplete="new-password"></label>' : ''}
+      ${reg ? `
+        <label class="tos-check-row">
+          <input type="checkbox" name="tos_agreed" id="authTosAgreed">
+          <span>Согласен с <a class="tos-link" id="authTosLink">Пользовательским соглашением</a> <i>*</i></span>
+        </label>
+      ` : ''}
       <button class="submit">${reg ? 'Продолжить' : 'Вход'}</button>
       <div class="status"></div>
       <div class="err">${esc(error)}</div>
@@ -369,6 +450,10 @@ function renderAuth(error = '') {
     renderAuth();
   }));
   $('#chk', f).onclick = () => { S.server = serverInput(); store.set('server', S.server); checkServer(); };
+  $('#authTosLink', f)?.addEventListener('click', (e) => {
+    e.preventDefault();
+    openTosModal({ mandatory: false });
+  });
   checkServer();
   $<HTMLInputElement>('input[name=username]', f).focus();
 
@@ -383,6 +468,7 @@ function renderAuth(error = '') {
       if (!/^[\p{L}\d_.-]{2,32}$/u.test(username)) return fail('Ник: от 2 до 32 символов — буквы, цифры, «_», «.», «-». Без пробелов.');
       if (password.length < 6) return fail('Пароль должен быть не короче 6 символов.');
       if (password !== fd.get('password2')) return fail('Пароли не совпадают.');
+      if (!fd.get('tos_agreed')) return fail('Для создания аккаунта необходимо согласиться с Пользовательским соглашением.');
     }
     S.server = serverInput();
     store.set('server', S.server);
@@ -390,7 +476,11 @@ function renderAuth(error = '') {
     btn.disabled = true;
     status(reg ? 'Создаю аккаунт…' : 'Вхожу…');
     try {
-      const r = await api('/api/' + authMode, { username, password });
+      const r = await api('/api/' + authMode, {
+        username,
+        password,
+        ...(reg ? { tos_agreed: true } : {}),
+      });
       status('Готово, загружаю…');
       S.token = r.token;
       store.set('token', r.token);
@@ -433,6 +523,10 @@ function logout() {
   S.gid = 0;
   S.groups = [];
   S.msgs.clear();
+  S.hasMore.clear();
+  S.loadingMore.clear();
+  S.pins.clear();
+  S.drafts.clear();
   S.unread.clear();
   resetVerity();
   store.set('token', '');
@@ -508,6 +602,20 @@ function start(me: User) {
   connectWs();
   syncServerRingtone();
   loadGifs();
+  if (!me.tos_ver || me.tos_ver < CURRENT_TOS_VER) {
+    openTosModal({
+      mandatory: true,
+      onAccept: async () => {
+        try {
+          const res = await api('/api/me/accept_tos', { ver: CURRENT_TOS_VER });
+          S.me!.tos_ver = res.tos_ver || CURRENT_TOS_VER;
+        } catch (err) {
+          toast((err as Error).message);
+          throw err;
+        }
+      },
+    });
+  }
 }
 
 async function act(b: HTMLElement) {
@@ -593,6 +701,19 @@ async function act(b: HTMLElement) {
       if (await confirmDlg('Удалить сообщение', 'Сообщение исчезнет у всех в беседе. Это нельзя отменить.', 'Удалить'))
         try { await api('/api/messages/delete', { id }); } catch (err) { toast((err as Error).message); }
       return;
+    case 'pinmsg': {
+      const m = S.msgs.get(convKey())?.find((x) => x.id === id);
+      const pinned = !(m?.pinned_at);
+      try { await api('/api/messages/pin', { id, pinned }); } catch (err) { toast((err as Error).message); }
+      return;
+    }
+    case 'unpinbar': {
+      try { await api('/api/messages/pin', { id, pinned: false }); } catch (err) { toast((err as Error).message); }
+      return;
+    }
+    case 'pins': return openPinnedModal();
+    case 'jumpmsg': return jumpToMsg(id);
+    case 'loadmore': { const c = conv(); return c && loadOlderMsgs(c); }
     case 'gopen': return group(id) && openGroup(id);
     case 'gcall':
       if (S.gid !== id) openGroup(id);
@@ -601,6 +722,10 @@ async function act(b: HTMLElement) {
     case 'gnew': return openPicker(0, id ? [id] : []);
     case 'gadd': return openPicker(id);
     case 'grename': return renameGroup(id);
+    case 'gsettings': return openGroupSettings(Number(b.dataset.gid || b.dataset.id || S.gid));
+    case 'gmemopt': return openGroupMemberDialog(Number(b.dataset.gid || S.gid), Number(b.dataset.uid || b.dataset.id));
+    case 'pmusic-toggle': return toggleProfileMusic(b.dataset.file || '', b.dataset.title);
+    case 'tos-open': return openTosModal({ mandatory: false });
     case 'gkick': case 'gleave': {
       const g = group(Number(b.dataset.gid));
       if (!g) return;
@@ -662,8 +787,16 @@ async function act(b: HTMLElement) {
     case 'dl': if (tauri) toast(`Скачиваю «${b.dataset.name}»…`); return;
     case 'gfav': return toggleFavGif(b.dataset.fid!);
     case 'view': {
-      const f = S.msgs.get(convKey())?.find((m) => m.file?.id === b.dataset.fid)?.file;
-      return f && openViewer(f);
+      const msgs = S.msgs.get(convKey()) || [];
+      const f = msgs.find((m) => m.file?.id === b.dataset.fid)?.file;
+      if (!f) return;
+      const albumEl = b.closest<HTMLElement>('.att-album');
+      let list: Att[] | undefined;
+      if (albumEl?.dataset.albumIds) {
+        const ids = new Set(albumEl.dataset.albumIds.split(' ').map(Number));
+        list = msgs.filter((m) => ids.has(m.id) && m.file && IMG_RE.test(m.file.type)).map((m) => m.file!);
+      }
+      return openViewer(f, list);
     }
     case 'upcancel': {
       const up = S.uploads.find((u) => u.key === id);
@@ -726,7 +859,19 @@ async function loadGroups() {
   if (document.querySelector('.dlg-bg.picker')) closeDlg(); // список друзей в окне выбора устарел
   renderFriends();
   if (!S.gid) return;
-  renderMessages(); // ники в шапках сообщений
+  const g = group(S.gid);
+  if (g) {
+    const blockedNow = isGroupMuted(g) || (!g.perms?.send_messages && !isGroupAdmin(g));
+    const wasBlocked = !!document.querySelector('.composer-blocked');
+    const cantMediaNow = !g.perms?.send_media && !isGroupAdmin(g);
+    const hasAttachBtn = !!document.getElementById('attach');
+    if (blockedNow !== wasBlocked || (!blockedNow && hasAttachBtn === cantMediaNow)) {
+      renderChat();
+      return;
+    }
+  }
+  renderPinBar();
+  renderMessages({ scroll: 'preserve' }); // ники в шапках сообщений
   const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
   if (ta) ta.placeholder = composerHint(conv()!); // группу могли переименовать
 }
@@ -970,6 +1115,198 @@ function openGroup(id: number) {
   return openConv();
 }
 
+const cacheKey = (key: string) => `msgs:${S.me?.id || 0}:${key}`;
+function cacheMsgs(key: string, list: Msg[]) {
+  if (!S.me) return;
+  idb('readwrite', (s) => s.put(list.slice(-2000), cacheKey(key))).catch(() => {});
+}
+function loadCachedMsgs(key: string) {
+  if (!S.me) return Promise.resolve<Msg[] | undefined>(undefined);
+  return idb<Msg[]>('readonly', (s) => s.get(cacheKey(key))).catch(() => undefined);
+}
+
+const canPinMsg = (g?: Group) => !g || (!isGroupMuted(g) && (g.perms?.pin_messages !== false || isGroupAdmin(g)));
+
+function msgPreviewText(m: Msg) {
+  if (m.text) return m.text.replace(/\s+/g, ' ').trim();
+  if (m.file) {
+    if (IMG_RE.test(m.file.type)) return m.file.type === 'image/gif' ? 'GIF' : 'Фото';
+    if (VID_RE.test(m.file.type)) return 'Видео';
+    if (m.file.type.startsWith('audio/')) return 'Аудио: ' + m.file.name;
+    return m.file.name;
+  }
+  return 'Сообщение';
+}
+
+function renderPinBar() {
+  const bar = document.getElementById('pinbar');
+  const c = conv();
+  if (!bar || !c) return;
+  const pins = S.pins.get(c.key) || [];
+  if (!pins.length) {
+    bar.hidden = true;
+    bar.innerHTML = '';
+    return;
+  }
+  const g = S.gid ? group(S.gid) : undefined;
+  const top = pins[0];
+  const canUnpin = canPinMsg(g);
+  const thumb = top.file && IMG_RE.test(top.file.type)
+    ? `<img class="pin-thumb" src="${esc(fileUrl(top.file))}" alt="" draggable="false">` : '';
+  bar.hidden = false;
+  bar.innerHTML = `
+    <div class="pin-bar-main" data-act="jumpmsg" data-id="${top.id}" title="Перейти к сообщению">
+      <span class="pin-bar-ic">${ic('pin', 16)}</span>
+      ${thumb}
+      <div class="pin-bar-txt">
+        <b>Закреплённое сообщение${pins.length > 1 ? ` · ${pins.length}` : ''}</b>
+        <span>${esc(msgPreviewText(top))}</span>
+      </div>
+    </div>
+    <div class="pin-bar-btns">
+      <button type="button" class="ibtn sm" data-act="pins" title="Все закреплённые сообщения (${pins.length})">${ic('queue', 18)}</button>
+      ${canUnpin ? `<button type="button" class="ibtn sm" data-act="unpinbar" data-id="${top.id}" title="Открепить сообщение">${ic('close', 18)}</button>` : ''}
+    </div>`;
+}
+
+function openPinnedModal() {
+  const c = conv();
+  if (!c) return;
+  const g = S.gid ? group(S.gid) : undefined;
+  const canUnpin = canPinMsg(g);
+  const draw = () => {
+    const pins = S.pins.get(c.key) || [];
+    return `
+      <div class="pins-head">
+        <h3>${ic('pin', 20)}Закреплённые сообщения (${pins.length})</h3>
+        <button class="ibtn" data-r="0" title="Закрыть">${ic('close', 20)}</button>
+      </div>
+      <div class="pins-list">${pins.length ? pins.map((m) => {
+        const u = m.sender === S.me?.id ? S.me! : S.peer ?? userById(m.sender) ?? { id: m.sender, username: m.sname || '???' };
+        const isImg = m.file && IMG_RE.test(m.file.type);
+        return `
+          <div class="pin-item" data-mid="${m.id}">
+            <div class="pin-item-top">
+              ${avatar(u, 24)}<b>${esc(uname(u))}</b><time>${stamp(m.created)}</time>
+              <span class="grow"></span>
+              <button class="btn sm sec" data-pjump="${m.id}">Перейти</button>
+              ${canUnpin ? `<button class="ibtn sm" data-punpin="${m.id}" title="Открепить">${ic('close', 16)}</button>` : ''}
+            </div>
+            ${isImg ? `<img class="pin-item-img" src="${esc(fileUrl(m.file!))}" alt="" draggable="false">` : ''}
+            ${m.text ? `<p class="pin-item-txt">${linkify(emojify(esc(m.text)))}</p>` : (!isImg && m.file ? `<p class="pin-item-txt">📎 ${esc(m.file.name)}</p>` : '')}
+          </div>`;
+      }).join('') : '<div class="muted" style="padding:24px;text-align:center">В этой беседе пока нет закреплённых сообщений</div>'}</div>`;
+  };
+  const bg = showDlg('pins-dlg', draw());
+  const dlg = $('.dlg', bg);
+  bg.onclick = async (e) => {
+    const t = e.target as HTMLElement;
+    if (t.closest('[data-r="0"]')) return closeDlg();
+    const jump = t.closest<HTMLElement>('[data-pjump]');
+    if (jump) {
+      const id = Number(jump.dataset.pjump);
+      closeDlg();
+      return jumpToMsg(id);
+    }
+    const unpin = t.closest<HTMLElement>('[data-punpin]');
+    if (unpin) {
+      const id = Number(unpin.dataset.punpin);
+      try {
+        await api('/api/messages/pin', { id, pinned: false });
+        if (bg.isConnected) dlg.innerHTML = draw();
+      } catch (err) { toast((err as Error).message); }
+    }
+  };
+}
+
+async function loadPins(c: Conv) {
+  try {
+    const pins: Msg[] = await api('/api/messages/pinned?' + (c.to.group ? 'group=' + c.to.group : 'peer=' + c.to.peer));
+    S.pins.set(c.key, pins);
+    if (convKey() === c.key) renderPinBar();
+  } catch {}
+}
+
+function mergeServerLatest(existing: Msg[], latest: Msg[], pageSize: number): { list: Msg[]; hasMore: boolean } {
+  if (latest.length < pageSize) return { list: latest, hasMore: false };
+  const minLatestId = latest[0].id;
+  const older = existing.filter((m) => m.id < minLatestId);
+  return { list: [...older, ...latest], hasMore: true };
+}
+
+async function syncConv(c: Conv) {
+  try {
+    const ep = c.to.group ? `/api/group/messages?group=${c.to.group}&limit=50` : `/api/dm/messages?peer=${c.to.peer}&limit=50`;
+    const latest: Msg[] = await api(ep);
+    const prev = S.msgs.get(c.key) || [];
+    const { list, hasMore } = prev.length ? mergeServerLatest(prev, latest, 50) : { list: latest, hasMore: latest.length >= 50 };
+    S.msgs.set(c.key, list);
+    S.hasMore.set(c.key, prev.length && latest.length === 50 ? (S.hasMore.get(c.key) ?? hasMore) : hasMore);
+    cacheMsgs(c.key, list);
+    if (convKey() === c.key) {
+      renderMessages({ scroll: prev.length ? 'auto' : 'bottom' });
+    }
+  } catch {}
+  loadPins(c);
+}
+
+async function loadOlderMsgs(c: Conv, limit = 60): Promise<number> {
+  if (S.loadingMore.has(c.key) || S.hasMore.get(c.key) === false) return 0;
+  const cur = S.msgs.get(c.key) || [];
+  const oldest = cur[0]?.id;
+  if (!oldest) { S.hasMore.set(c.key, false); return 0; }
+  S.loadingMore.add(c.key);
+  if (convKey() === c.key) document.getElementById('loadmore')?.classList.add('busy');
+  try {
+    const ep = c.to.group
+      ? `/api/group/messages?group=${c.to.group}&before=${oldest}&limit=${limit}`
+      : `/api/dm/messages?peer=${c.to.peer}&before=${oldest}&limit=${limit}`;
+    const batch: Msg[] = await api(ep);
+    const seen = new Set(cur.map((m) => m.id));
+    const fresh = batch.filter((m) => !seen.has(m.id));
+    const merged = [...fresh, ...cur];
+    S.msgs.set(c.key, merged);
+    S.hasMore.set(c.key, batch.length >= limit);
+    cacheMsgs(c.key, merged);
+    if (convKey() === c.key) renderMessages({ scroll: 'prepend' });
+    return batch.length;
+  } catch {
+    return 0;
+  } finally {
+    S.loadingMore.delete(c.key);
+    document.getElementById('loadmore')?.classList.remove('busy');
+  }
+}
+
+function findMsgEl(targetId: number): HTMLElement | null {
+  const direct = document.querySelector<HTMLElement>(`#msgs [data-mid="${targetId}"]`);
+  if (direct) return direct;
+  for (const el of document.querySelectorAll<HTMLElement>('#msgs [data-album-ids]')) {
+    if ((el.dataset.albumIds || '').split(' ').includes(String(targetId))) return el;
+  }
+  return null;
+}
+
+async function jumpToMsg(targetId: number) {
+  const c = conv();
+  if (!c || !targetId) return;
+  let el = findMsgEl(targetId);
+  let tries = 0;
+  while (!el && S.hasMore.get(c.key) !== false && tries < 25) {
+    tries++;
+    const n = await loadOlderMsgs(c, 200);
+    if (!n) break;
+    el = findMsgEl(targetId);
+  }
+  if (!el) return toast('Сообщение не найдено (возможно, оно было удалено)');
+  msgStick = false;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.remove('msg-flash');
+  void el.offsetWidth;
+  el.classList.add('msg-flash');
+  setTimeout(() => el?.classList.remove('msg-flash'), 2200);
+}
+
 async function openConv() {
   const c = conv();
   if (!c) return goHome();
@@ -983,10 +1320,13 @@ async function openConv() {
   // общие друзья и группы для профиля справа
   if (S.peer) { const id = S.peer.id; loadProfile(id).then(() => S.peer?.id === id && renderProfile()); }
   if (!S.msgs.has(c.key)) {
-    const msgs = await api(S.gid ? '/api/group/messages?group=' + S.gid : '/api/dm/messages?peer=' + S.peer!.id);
-    S.msgs.set(c.key, msgs);
-    if (convKey() === c.key) renderMessages();
+    const cached = await loadCachedMsgs(c.key);
+    if (cached?.length && !S.msgs.has(c.key)) {
+      S.msgs.set(c.key, cached);
+      if (convKey() === c.key) renderMessages({ scroll: 'bottom' });
+    }
   }
+  syncConv(c);
 }
 
 function renderTop() {
@@ -995,11 +1335,12 @@ function renderTop() {
   if (g) {
     const inCall = C.state !== 'idle' && C.gid === g.id;
     $('#topbar').innerHTML = `
-      ${BACK}<div class="tb-title">${gavatar(g, 24)}<b class="tb-edit" data-act="grename" data-id="${g.id}" title="Изменить название группы">${esc(gname(g))}</b></div>
+      ${BACK}<div class="tb-title">${gavatar(g, 24)}<b class="tb-edit" data-act="${isGroupAdmin(g) ? 'gsettings' : 'grename'}" data-id="${g.id}" title="${isGroupAdmin(g) ? 'Настройки группы' : 'Название группы'}">${esc(gname(g))}</b></div>
       <div class="tb-actions">
         <button class="tb-btn ${g.call.length && !inCall ? 'live' : ''}" data-act="gcall" data-id="${g.id}" title="${g.call.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
         <button class="tb-btn ${P.conv === 'g' + g.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
-        <button class="tb-btn" data-act="gadd" data-id="${g.id}" title="Добавить друзей в группу">${ic('addFriend', 22)}</button>
+        ${g.perms?.add_members !== false || isGroupAdmin(g) ? `<button class="tb-btn" data-act="gadd" data-id="${g.id}" title="Добавить друзей в группу">${ic('addFriend', 22)}</button>` : ''}
+        ${isGroupAdmin(g) ? `<button class="tb-btn" data-act="gsettings" data-id="${g.id}" title="Настройки группы">${ic('gear', 22)}</button>` : ''}
         <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть список участников' : 'Показать список участников'}">${ic('friends', 22)}</button>
       </div>`;
     return;
@@ -1106,12 +1447,43 @@ function renderChat() {
   const c = conv();
   if (!c) return renderHome();
   renderTop();
+  const g = S.gid ? group(S.gid) : undefined;
+  const muted = g && isGroupMuted(g);
+  const cantSend = g && (!g.perms?.send_messages && !isGroupAdmin(g));
+  const cantMedia = g && (!g.perms?.send_media && !isGroupAdmin(g));
+
+  if (muted || cantSend) {
+    $('#chat').innerHTML = `
+      <div id="pinbar" class="pin-bar" hidden></div>
+      <div id="msgs"></div>
+      <div class="composer-wrap">
+        <div class="composer composer-blocked">
+          <span class="cb-ic">${ic(muted ? 'mute' : 'shield', 22)}</span>
+          <div class="cb-txt">
+            <b>${muted ? 'Вы временно замучены в этой группе' : 'Отправка сообщений отключена'}</b>
+            <span>${muted ? `Осталось: ${groupMuteRemaining(g)}. Отправка сообщений и файлов заблокирована.` : 'Администратор группы отключил отправку сообщений для обычных участников.'}</span>
+          </div>
+        </div>
+      </div>`;
+    const box = $('#msgs');
+    box.onscroll = () => {
+      msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      if (box.scrollTop < 100 && S.hasMore.get(c.key) !== false) loadOlderMsgs(c);
+    };
+    box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
+    renderPinBar();
+    renderMessages({ scroll: 'bottom' });
+    renderProfile();
+    return;
+  }
+
   $('#chat').innerHTML = `
+    <div id="pinbar" class="pin-bar" hidden></div>
     <div id="msgs"></div>
     <form id="send"><div class="ac" hidden></div>
       <div id="attShelf" class="att-shelf" hidden></div>
       <div class="composer">
-        <button type="button" class="att-btn" id="attach" title="Отправить файл">${ic('attach', 24)}</button>
+        ${cantMedia ? '' : `<button type="button" class="att-btn" id="attach" title="Отправить файл">${ic('attach', 24)}</button>`}
         <input type="file" id="attfile" multiple hidden>
         <textarea rows="1" maxlength="4000" placeholder="${esc(composerHint(c))}"></textarea>
         <button type="button" class="gif-btn" id="gifbtn" title="Гифки"><span>GIF</span></button>
@@ -1119,7 +1491,8 @@ function renderChat() {
       </div></form>`;
   const ta = $<HTMLTextAreaElement>('#send textarea');
   const pick = $<HTMLInputElement>('#attfile');
-  $('#attach').onclick = () => pick.click();
+  const attachBtn = document.getElementById('attach');
+  if (attachBtn) attachBtn.onclick = () => pick.click();
   bindEmoji(ta, $('#emobtn'), $('#send .ac'));
   $('#gifbtn').onclick = () => openGifPicker($('#gifbtn'), c);
   pick.onchange = () => { if (pick.files?.length) stageFiles(pick.files); pick.value = ''; ta.focus(); };
@@ -1129,35 +1502,71 @@ function renderChat() {
     if (files?.length) { e.preventDefault(); stageFiles(files); }
   };
   const box = $('#msgs');
-  box.onscroll = () => { msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80; };
+  box.onscroll = () => {
+    msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (box.scrollTop < 100 && S.hasMore.get(c.key) !== false) loadOlderMsgs(c);
+  };
   // картинка без известного размера догрузилась — не даём ленте уехать вверх
   box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
+  const savedDraft = S.drafts.get(c.key);
+  if (savedDraft) { ta.value = savedDraft; grow(); }
   const send = async () => {
     const text = replaceCodes(ta.value.trim());
     if (!text && !stagedFiles.length) return;
     const filesToSend = [...stagedFiles];
     stagedFiles = [];
     renderAttShelf();
-    if (text) {
-      ta.value = '';
-      grow();
-      noteUsed(text);
+    S.drafts.delete(c.key);
+    ta.value = '';
+    grow();
+    if (text) noteUsed(text);
+
+    if (!filesToSend.length) {
       try { await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text }); } catch (err) { toast((err as Error).message); }
+      return;
     }
+
+    const isAlbumPhoto = (s: StagedFile) => s.isImg && s.file.type !== 'image/gif';
+    const batches: { items: StagedFile[]; album: string | null }[] = [];
     for (const s of filesToSend) {
-      uploadFile(c, s.file);
-      try { URL.revokeObjectURL(s.url); } catch {}
+      const lastBatch = batches[batches.length - 1];
+      if (isAlbumPhoto(s) && lastBatch && lastBatch.items.every(isAlbumPhoto) && lastBatch.items.length < 10) {
+        lastBatch.items.push(s);
+      } else {
+        batches.push({ items: [s], album: null });
+      }
+    }
+    for (const b of batches) {
+      if (b.items.length >= 2 && b.items.every(isAlbumPhoto)) {
+        b.album = 'a_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      }
+    }
+
+    let pendingText = text;
+    if (pendingText && encodeURIComponent(pendingText).length > 2500) {
+      try { await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text: pendingText }); } catch (err) { toast((err as Error).message); }
+      pendingText = '';
+    }
+
+    for (const b of batches) {
+      for (const s of b.items) {
+        const cap = pendingText;
+        pendingText = '';
+        await uploadFile(c, s.file, { album: b.album || undefined, text: cap || undefined });
+        try { URL.revokeObjectURL(s.url); } catch {}
+      }
     }
   };
-  ta.addEventListener('input', grow);
+  ta.addEventListener('input', () => { S.drafts.set(c.key, ta.value); grow(); });
   ta.addEventListener('keydown', (e) => {
     if (e.defaultPrevented) return; // Enter выбрал подсказку эмодзи
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   renderAttShelf();
+  renderPinBar();
   ta.focus();
-  renderMessages();
+  renderMessages({ scroll: 'bottom' });
   renderProfile();
 }
 
@@ -1420,27 +1829,162 @@ let msgStick = true; // лента прокручена до конца — но
 // Системное сообщение группы: «X добавил(а) Y в группу» и т.п.
 function renderSys(m: Msg, who: string) {
   const b = (s: string) => `<b>${esc(s)}</b>`;
-  const [icon, cls, text] = {
-    create: ['arrowIn', 'in', `${b(who)} создал(а) группу.`],
-    add: ['arrowIn', 'in', `${b(who)} добавил(а) ${b(m.text)} в группу.`],
-    leave: ['arrowOut', 'out', `${b(m.text)} покинул(а) группу.`],
-    kick: ['arrowOut', 'out', `${b(who)} исключил(а) ${b(m.text)} из группы.`],
-    rename: ['edit', '', m.text ? `${b(who)} изменил(а) название группы: ${b(m.text)}` : `${b(who)} убрал(а) название группы.`],
-    call: ['phone', 'in', `${b(who)} начал(а) звонок.`],
-  }[m.kind!] as [keyof typeof ICON, string, string];
+  let icon: keyof typeof ICON = 'arrowIn';
+  let cls = 'in';
+  let text = '';
+  switch (m.kind) {
+    case 'create':
+      icon = 'arrowIn'; cls = 'in'; text = `${b(who)} создал(а) группу.`; break;
+    case 'add':
+      icon = 'arrowIn'; cls = 'in'; text = `${b(who)} добавил(а) ${b(m.text)} в группу.`; break;
+    case 'leave':
+      icon = 'arrowOut'; cls = 'out'; text = `${b(m.text)} покинул(а) группу.`; break;
+    case 'kick':
+      icon = 'arrowOut'; cls = 'out'; text = `${b(who)} исключил(а) ${b(m.text)} из группы.`; break;
+    case 'ban': {
+      const [target, reason] = (m.text || '').split(':');
+      icon = 'ban'; cls = 'out';
+      text = `${b(who)} заблокировал(а) ${b(target || m.text)} в группе${reason ? ` (причина: ${esc(reason)})` : ''}.`;
+      break;
+    }
+    case 'unban':
+      icon = 'check'; cls = 'in'; text = `${b(who)} разблокировал(а) ${b(m.text)} в группе.`; break;
+    case 'role': {
+      const [target, role] = (m.text || '').split(':');
+      icon = 'shield'; cls = 'in';
+      text = role === 'admin'
+        ? `${b(who)} назначил(а) ${b(target || m.text)} администратором группы.`
+        : `${b(who)} снял(а) права администратора с ${b(target || m.text)}.`;
+      break;
+    }
+    case 'tag': {
+      const [target, tag] = (m.text || '').split(':');
+      icon = 'tag'; cls = 'in';
+      text = tag
+        ? `${b(who)} установил(а) тег [${esc(tag)}] для ${b(target || m.text)}.`
+        : `${b(who)} убрал(а) тег у ${b(target || m.text)}.`;
+      break;
+    }
+    case 'mute': {
+      const [target, dur] = (m.text || '').split(':');
+      const durSec = Number(dur) || 0;
+      const durStr = durSec >= 86400 ? `${Math.round(durSec / 86400)} дн.` : durSec >= 3600 ? `${Math.round(durSec / 3600)} ч.` : `${Math.round(durSec / 60)} мин.`;
+      icon = 'mute'; cls = 'out';
+      text = `${b(who)} замутил(а) ${b(target || m.text)} на ${durStr}.`;
+      break;
+    }
+    case 'unmute': {
+      const [target] = (m.text || '').split(':');
+      icon = 'volume'; cls = 'in';
+      text = `${b(who)} снял(а) мут с ${b(target || m.text)}.`;
+      break;
+    }
+    case 'transfer':
+      icon = 'crown'; cls = 'in'; text = `${b(who)} передал(а) права создателя группы ${b(m.text)}.`; break;
+    case 'rename':
+      icon = 'edit'; cls = ''; text = m.text ? `${b(who)} изменил(а) название группы: ${b(m.text)}` : `${b(who)} убрал(а) название группы.`; break;
+    case 'call':
+      icon = 'phone'; cls = 'in'; text = `${b(who)} начал(а) звонок.`; break;
+    case 'pin': {
+      const idx = (m.text || '').indexOf(':');
+      const mid = idx > 0 ? Number(m.text.slice(0, idx)) : 0;
+      const preview = idx > 0 ? m.text.slice(idx + 1).trim() : '';
+      icon = 'pin'; cls = 'in';
+      const jump = mid ? `<a class="sys-pin-link" data-act="jumpmsg" data-id="${mid}">сообщение${preview ? `: «${esc(preview)}»` : ''}</a>` : 'сообщение';
+      text = `${b(who)} закрепил(а) ${jump}.`;
+      break;
+    }
+    default:
+      icon = 'gear'; cls = ''; text = `${b(who)} обновил(а) настройки группы.`; break;
+  }
   return `<div class="msg sys"><span class="sys-ic ${cls}">${ic(icon, 18)}</span><p>${text} <time>${stamp(m.created)}</time></p></div>`;
 }
 
-function renderMessages() {
+const isAlbumPhotoMsg = (m: Msg) => !m.kind && !!m.file && IMG_RE.test(m.file.type) && m.file.type !== 'image/gif';
+
+type RenderItem = { kind: 'sys'; m: Msg } | { kind: 'single'; m: Msg } | { kind: 'album'; items: Msg[] };
+
+function groupMessagesForRender(msgsList: Msg[]): RenderItem[] {
+  const out: RenderItem[] = [];
+  for (const m of msgsList) {
+    if (m.kind) { out.push({ kind: 'sys', m }); continue; }
+    if (isAlbumPhotoMsg(m)) {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === 'album' && prev.items.length < 10) {
+        const first = prev.items[0];
+        const last = prev.items[prev.items.length - 1];
+        const sameAlbum = !!m.album && !!first.album && m.album === first.album && m.sender === first.sender;
+        const closeQuick = !m.album && !first.album && m.sender === last.sender && sameDay(last.created, m.created) && m.created - last.created <= 5000 && !m.text;
+        if (sameAlbum || closeQuick) {
+          prev.items.push(m);
+          continue;
+        }
+      } else if (prev && prev.kind === 'single' && isAlbumPhotoMsg(prev.m)) {
+        const first = prev.m;
+        const sameAlbum = !!m.album && !!first.album && m.album === first.album && m.sender === first.sender;
+        const closeQuick = !m.album && !first.album && m.sender === first.sender && sameDay(first.created, m.created) && m.created - first.created <= 5000 && !m.text;
+        if (sameAlbum || closeQuick) {
+          out[out.length - 1] = { kind: 'album', items: [first, m] };
+          continue;
+        }
+      }
+    }
+    out.push({ kind: 'single', m });
+  }
+  return out;
+}
+
+function renderMsgActions(m: Msg, g?: Group, meId = S.me!.id) {
+  const canDel = m.sender === meId || (g && isGroupAdmin(g));
+  const canPin = canPinMsg(g);
+  if (!canDel && !canPin) return '';
+  return `<div class="msg-actions">
+    ${canPin ? `<button class="msg-act ${m.pinned_at ? 'on' : ''}" data-act="pinmsg" data-id="${m.id}" title="${m.pinned_at ? 'Открепить' : 'Закрепить сообщение'}">${ic('pin', 16)}</button>` : ''}
+    ${canDel ? `<button class="msg-act del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех">${ic('trash', 16)}</button>` : ''}
+  </div>`;
+}
+
+function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id) {
+  const n = items.length;
+  const ids = items.map((x) => x.id).join(' ');
+  const canPin = canPinMsg(g);
+  const tiles = items.map((x) => {
+    const f = x.file!;
+    const canDel = x.sender === meId || (g && isGroupAdmin(g));
+    return `
+      <div class="album-tile" data-act="view" data-fid="${f.id}" title="${esc(f.name)}">
+        <img data-fid="${f.id}" src="${esc(fileUrl(f))}" alt="${esc(f.name)}" draggable="false">
+        ${x.pinned_at ? `<span class="tile-pin" title="Закреплено">${ic('pin', 12)}</span>` : ''}
+        ${canDel || canPin ? `<div class="tile-acts">
+          ${canPin ? `<button class="tile-btn ${x.pinned_at ? 'on' : ''}" data-act="pinmsg" data-id="${x.id}" title="${x.pinned_at ? 'Открепить' : 'Закрепить это фото'}">${ic('pin', 13)}</button>` : ''}
+          ${canDel ? `<button class="tile-btn del" data-act="delmsg" data-id="${x.id}" title="Удалить фото">${ic('trash', 13)}</button>` : ''}
+        </div>` : ''}
+      </div>`;
+  }).join('');
+  const captions = items.filter((x) => x.text).map((x) =>
+    `<p${isJumbo(x.text) ? ' class="jumbo"' : ''}>${linkify(emojify(x.text))}</p>` + linkCards(x.text)
+  ).join('');
+  return `<div class="att-album n-${n}" data-album-ids="${ids}">${tiles}</div>${captions}`;
+}
+
+function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepend' } = {}) {
   const box = document.getElementById('msgs');
   const c = conv();
   if (!box || !c) return;
+  const scrollMode = opts.scroll ?? 'auto';
+  const prevTop = box.scrollTop;
+  const prevBottom = box.scrollHeight - box.scrollTop;
+  const wasStick = msgStick;
+
   const me = S.me!;
   const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
   const msgsList = S.msgs.get(c.key) || [];
+  const hasMore = S.hasMore.get(c.key) === true;
   let html = '';
-  if (msgsList.length === 0 && mascotOn()) {
+  if (hasMore && msgsList.length > 0) {
+    html += `<div id="loadmore" class="load-more ${S.loadingMore.has(c.key) ? 'busy' : ''}"><button type="button" class="btn sm sec" data-act="loadmore"><span class="spin"></span>Загрузить предыдущие сообщения</button></div>`;
+  } else if (msgsList.length === 0 && mascotOn()) {
     html = `<div class="intro intro-empty-nova">
       <img src="${novaWave}" class="nova-chat-img" alt="Нова" draggable="false">
       <h1>${p ? esc(uname(p)) : esc(c.name)}</h1>
@@ -1452,34 +1996,54 @@ function renderMessages() {
       ? `<div class="intro">${avatar(p, 80)}<h1>${esc(uname(p))}</h1><div class="intro-u">${esc(p.username)}</div>
           <p>Это начало истории ваших личных сообщений с <b>${esc(uname(p))}</b>.</p></div>`
       : `<div class="intro">${gavatar(g!, 80)}<h1>${esc(c.name)}</h1>
+          ${g?.description ? `<p class="intro-desc">${esc(g.description)}</p>` : ''}
           <p>Добро пожаловать в начало группы <b>${esc(c.name)}</b>.</p></div>`;
   }
   // автор: в группе — участник (или ник из сообщения, если он уже вышел)
   const author = (m: Msg): User => m.sender === me.id ? me : p ?? userById(m.sender) ?? { id: m.sender, username: m.sname || '???' };
   let prev: Msg | null = null;
   let last = 0; // время предыдущего сообщения — для разделителя дней
-  for (const m of S.msgs.get(c.key) || []) {
+  for (const item of groupMessagesForRender(msgsList)) {
+    const m = item.kind === 'album' ? item.items[0] : item.m;
     if (!last || !sameDay(last, m.created))
       html += `<div class="day"><span>${new Date(m.created).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' })}</span></div>`;
     last = m.created;
-    if (m.kind) {
+    if (item.kind === 'sys') {
       html += renderSys(m, uname(author(m)));
       prev = null;
       continue;
     }
-    const del = m.sender === me.id ? `<button class="msg-del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех">${ic('trash', 18)}</button>` : '';
-    const link = m.text ? imageLink(m.text) : '';
-    const text = link ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
-      : (m.text ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}</p>` + linkCards(m.text) : '') + (m.file ? renderAtt(m.file) : '');
+    const isAlbum = item.kind === 'album';
+    const anyPinned = isAlbum ? item.items.some((x) => !!x.pinned_at) : !!m.pinned_at;
+    const actions = isAlbum ? '' : renderMsgActions(m, g, me.id);
+    const bodyHtml = isAlbum
+      ? renderAlbumGrid(item.items, g, me.id)
+      : (() => {
+          const link = m.text ? imageLink(m.text) : '';
+          return link
+            ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
+            : (m.text ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}</p>` + linkCards(m.text) : '') + (m.file ? renderAtt(m.file) : '');
+        })();
+    const pinBadge = anyPinned ? `<span class="pin-badge" title="Закреплено">${ic('pin', 12)}</span>` : '';
+    const extraAttrs = isAlbum ? `data-album-ids="${item.items.map((x) => x.id).join(' ')}"` : '';
     // подряд идущие сообщения одного автора в пределах 7 минут — одной группой, как в Discord
     if (prev && prev.sender === m.sender && m.created - prev.created < 7 * 60e3 && sameDay(prev.created, m.created)) {
-      html += `<div class="msg cont" data-mid="${m.id}">${del}<time>${new Date(m.created).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}</time>${text}</div>`;
+      html += `<div class="msg cont ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<time>${new Date(m.created).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}</time>${pinBadge}${bodyHtml}</div>`;
     } else {
       const u = author(m);
       const who = `data-act="user" data-id="${u.id}"`;
-      html += `<div class="msg head" data-mid="${m.id}">${del}<span class="mav" ${who}>${avatar(u, 40)}</span><div class="mh"><b ${who}>${esc(uname(u))}</b><time>${stamp(m.created)}</time></div>${text}</div>`;
+      let badgeHtml = '';
+      if (g) {
+        const mem = g.members.find((x) => x.id === m.sender);
+        if (mem) {
+          if (mem.tag) badgeHtml += `<span class="mem-tag" style="background:${mem.tag_color || '#5865f2'}">${esc(mem.tag)}</span>`;
+          if (g.owner === mem.id) badgeHtml += `<span class="mem-own" title="Владелец группы">${ic('crown', 14)}</span>`;
+          else if (mem.role === 'admin') badgeHtml += `<span class="mem-adm" title="Администратор группы">${ic('shield', 14)}</span>`;
+        }
+      }
+      html += `<div class="msg head ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<span class="mav" ${who}>${avatar(u, 40)}</span><div class="mh"><b ${who}>${esc(uname(u))}</b>${badgeHtml}<time>${stamp(m.created)}</time>${pinBadge}</div>${bodyHtml}</div>`;
     }
-    prev = m;
+    prev = item.kind === 'album' ? item.items[item.items.length - 1] : m;
   }
   html += S.uploads.filter((u) => u.conv === c.key).map(renderUpload).join('');
   // уже показанные картинки и плееры переносим в новую разметку как есть:
@@ -1490,8 +2054,15 @@ function renderMessages() {
     const old = keep.get(el.dataset.fid!);
     if (old) el.replaceWith(old);
   });
-  box.scrollTop = box.scrollHeight;
-  msgStick = true;
+  if (scrollMode === 'prepend') {
+    box.scrollTop = Math.max(0, box.scrollHeight - prevBottom);
+  } else if (scrollMode === 'preserve' || (scrollMode === 'auto' && !wasStick)) {
+    box.scrollTop = prevTop;
+    msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  } else {
+    box.scrollTop = box.scrollHeight;
+    msgStick = true;
+  }
   fillTitles(box);
 }
 
@@ -1587,55 +2158,102 @@ function finishUpload(up: Upload, err?: string) {
 }
 
 // Файл уходит на сервер одним запросом; сообщение с ним придёт обоим через WebSocket
-async function uploadFile(c: Conv, file: File) {
-  if (!file.size) return toast(`«${file.name}» — пустой файл (папки отправить нельзя)`);
-  if (file.size > MAX_FILE) return toast(`«${file.name}» больше ${MAX_FILE / 1048576} МБ`);
+function uploadFile(c: Conv, file: File, opts: { album?: string; text?: string } = {}): Promise<void> {
+  if (!file.size) { toast(`«${file.name}» — пустой файл (папки отправить нельзя)`); return Promise.resolve(); }
+  if (file.size > MAX_FILE) { toast(`«${file.name}» больше ${MAX_FILE / 1048576} МБ`); return Promise.resolve(); }
   const up: Upload = { key: ++upSeq, conv: c.key, name: file.name, size: file.size, sent: 0, xhr: new XMLHttpRequest() };
   S.uploads.push(up);
-  if (convKey() === c.key) renderMessages();
-  const dims = await mediaSize(file);
-  if (up.cancelled) return;
-  const qs = new URLSearchParams({ ...Object.fromEntries(Object.entries(c.to).map(([k, v]) => [k, String(v)])), name: file.name });
-  if (dims) { qs.set('w', String(dims[0])); qs.set('h', String(dims[1])); }
-  const xhr = up.xhr;
-  const fail = (why: string) => `Не удалось отправить «${file.name}»: ${why}`;
-  xhr.open('POST', `${S.server}/api/dm/file?${qs}`);
-  xhr.setRequestHeader('Authorization', 'Bearer ' + S.token);
-  xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-  xhr.upload.onprogress = (e) => {
-    up.sent = e.loaded;
-    const row = document.querySelector(`[data-up="${up.key}"]`);
-    if (!row) return;
-    $('.up-bar i', row).style.width = `${Math.min(100, (e.loaded / up.size) * 100)}%`;
-    $('.up-txt', row).textContent = e.loaded >= up.size ? 'Обработка…' : `${fsize(e.loaded)} из ${fsize(up.size)}`;
-  };
-  xhr.onload = () => {
-    if (xhr.status === 200) return finishUpload(up);
-    let why = 'HTTP ' + xhr.status;
-    try { why = JSON.parse(xhr.responseText).error || why; } catch {}
-    finishUpload(up, fail(why));
-  };
-  xhr.onerror = () => finishUpload(up, fail('нет связи с сервером'));
-  xhr.onabort = () => finishUpload(up);
-  xhr.send(file);
+  if (convKey() === c.key) renderMessages({ scroll: 'auto' });
+  return mediaSize(file).then((dims) => {
+    if (up.cancelled) return;
+    const qs = new URLSearchParams({ ...Object.fromEntries(Object.entries(c.to).map(([k, v]) => [k, String(v)])), name: file.name });
+    if (dims) { qs.set('w', String(dims[0])); qs.set('h', String(dims[1])); }
+    if (opts.album) qs.set('album', opts.album);
+    if (opts.text) qs.set('text', opts.text);
+    const xhr = up.xhr;
+    const fail = (why: string) => `Не удалось отправить «${file.name}»: ${why}`;
+    return new Promise<void>((resolve) => {
+      xhr.open('POST', `${S.server}/api/dm/file?${qs}`);
+      xhr.setRequestHeader('Authorization', 'Bearer ' + S.token);
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+      xhr.upload.onprogress = (e) => {
+        up.sent = e.loaded;
+        const row = document.querySelector(`[data-up="${up.key}"]`);
+        if (!row) return;
+        $('.up-bar i', row).style.width = `${Math.min(100, (e.loaded / up.size) * 100)}%`;
+        $('.up-txt', row).textContent = e.loaded >= up.size ? 'Обработка…' : `${fsize(e.loaded)} из ${fsize(up.size)}`;
+      };
+      xhr.onload = () => {
+        if (xhr.status === 200) { finishUpload(up); return resolve(); }
+        let why = 'HTTP ' + xhr.status;
+        try { why = JSON.parse(xhr.responseText).error || why; } catch {}
+        finishUpload(up, fail(why));
+        resolve();
+      };
+      xhr.onerror = () => { finishUpload(up, fail('нет связи с сервером')); resolve(); };
+      xhr.onabort = () => { finishUpload(up); resolve(); };
+      xhr.send(file);
+    });
+  });
 }
 
-// Просмотр картинки во весь экран
-function openViewer(f: Att) {
+// Просмотр картинки во весь экран (с перелистыванием альбома или всех фото беседы)
+let viewerKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+function openViewer(f: Att, albumList?: Att[]) {
   closeViewer();
+  const chatImgs = albumList && albumList.length > 0 ? albumList
+    : (S.msgs.get(convKey()) || []).filter((m) => m.file && IMG_RE.test(m.file.type)).map((m) => m.file!);
+  const items = chatImgs.some((x) => x.id === f.id) ? chatImgs : [f];
+  let idx = Math.max(0, items.findIndex((x) => x.id === f.id));
+
   const lb = document.createElement('div');
   lb.className = 'lightbox';
-  lb.innerHTML = `
-    <img src="${esc(fileUrl(f))}" alt="${esc(f.name)}">
-    <div class="lb-bar"><span>${esc(f.name)} • ${fsize(f.size)}</span>
-      <a href="${esc(fileUrl(f, true))}" class="lb-dl">${ic('download', 18)}Скачать</a></div>`;
-  lb.onclick = (e) => {
-    if ((e.target as HTMLElement).closest('.lb-dl')) { if (tauri) toast(`Скачиваю «${f.name}»…`); return; }
-    if ((e.target as HTMLElement).tagName !== 'IMG') closeViewer();
+  const draw = () => {
+    const cur = items[idx] || f;
+    const multi = items.length > 1;
+    lb.innerHTML = `
+      <div class="lb-stage">
+        ${multi ? `<button type="button" class="lb-nav prev" title="Предыдущее">${ic('chevronLeft', 28)}</button>` : ''}
+        <img src="${esc(fileUrl(cur))}" alt="${esc(cur.name)}">
+        ${multi ? `<button type="button" class="lb-nav next" title="Следующее">${ic('chevronRight', 28)}</button>` : ''}
+      </div>
+      <div class="lb-bar">
+        ${multi ? `<span class="lb-count">${idx + 1} / ${items.length}</span>` : ''}
+        <span>${esc(cur.name)} • ${fsize(cur.size)}</span>
+        <a href="${esc(fileUrl(cur, true))}" class="lb-dl">${ic('download', 18)}Скачать</a>
+      </div>
+      ${multi && items.length <= 20 ? `<div class="lb-thumbs">${items.map((x, i) => `
+        <button type="button" class="lb-th ${i === idx ? 'on' : ''}" data-lbi="${i}">
+          <img src="${esc(fileUrl(x))}" alt="" draggable="false">
+        </button>`).join('')}</div>` : ''}`;
   };
+  draw();
+  const step = (d: number) => {
+    if (items.length <= 1) return;
+    idx = (idx + d + items.length) % items.length;
+    draw();
+  };
+  lb.onclick = (e) => {
+    const t = e.target as HTMLElement;
+    if (t.closest('.lb-dl')) { if (tauri) toast(`Скачиваю «${items[idx].name}»…`); return; }
+    if (t.closest('.lb-nav.prev')) return step(-1);
+    if (t.closest('.lb-nav.next')) return step(1);
+    const th = t.closest<HTMLElement>('[data-lbi]');
+    if (th) { idx = Number(th.dataset.lbi); draw(); return; }
+    if (t.tagName !== 'IMG') closeViewer();
+  };
+  viewerKeyHandler = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') closeViewer();
+    else if (e.key === 'ArrowLeft') step(-1);
+    else if (e.key === 'ArrowRight') step(1);
+  };
+  window.addEventListener('keydown', viewerKeyHandler);
   document.body.append(lb);
 }
-const closeViewer = () => document.querySelector('.lightbox')?.remove();
+const closeViewer = () => {
+  document.querySelector('.lightbox')?.remove();
+  if (viewerKeyHandler) { window.removeEventListener('keydown', viewerKeyHandler); viewerKeyHandler = null; }
+};
 
 // Файл, брошенный мимо чата, не должен открываться в окне приложения вместо Startrack
 document.addEventListener('dragover', (e) => e.preventDefault());
@@ -1675,12 +2293,84 @@ function renderProfile() {
 const since = (t?: number) => t ? new Date(t).toLocaleDateString('ru', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
 const statusDot = (s: Status) => `<i class="sti ${s}"></i>`;
 
+// ---------- Аудиотрек профиля ----------
+let profileAudio: HTMLAudioElement | null = null;
+let profileAudioTrackId = '';
+let profileAudioPlaying = false;
+
+function stopProfileMusic() {
+  if (profileAudio) {
+    try {
+      profileAudio.pause();
+      profileAudio.src = '';
+    } catch {}
+    profileAudio = null;
+  }
+  profileAudioTrackId = '';
+  profileAudioPlaying = false;
+  document.querySelectorAll<HTMLElement>('.pc-music-widget').forEach((el) => {
+    el.classList.remove('playing');
+    const btn = el.querySelector<HTMLElement>('.pc-music-btn');
+    if (btn) btn.innerHTML = ic('play', 18);
+  });
+}
+
+function playProfileMusic(file: string, title?: string, force = false) {
+  if (!file) return stopProfileMusic();
+  const auto = store.get('profile_music_auto') !== '0';
+  if (!force && !auto) return;
+  if (profileAudioTrackId === file && profileAudio && !profileAudio.paused) return;
+  stopProfileMusic();
+  profileAudioTrackId = file;
+  const audio = new Audio(`${S.server}/api/sounds/${file}`);
+  audio.volume = 0.5;
+  audio.loop = true;
+  profileAudio = audio;
+  audio.play().then(() => {
+    profileAudioPlaying = true;
+    document.querySelectorAll<HTMLElement>(`.pc-music-widget[data-file="${file}"]`).forEach((el) => {
+      el.classList.add('playing');
+      const btn = el.querySelector<HTMLElement>('.pc-music-btn');
+      if (btn) btn.innerHTML = ic('pause', 18);
+    });
+  }).catch(() => {
+    profileAudioPlaying = false;
+  });
+}
+
+function toggleProfileMusic(file: string, title?: string) {
+  if (profileAudioTrackId === file && profileAudio && !profileAudio.paused) {
+    profileAudio.pause();
+    profileAudioPlaying = false;
+    document.querySelectorAll<HTMLElement>(`.pc-music-widget[data-file="${file}"]`).forEach((el) => {
+      el.classList.remove('playing');
+      const btn = el.querySelector<HTMLElement>('.pc-music-btn');
+      if (btn) btn.innerHTML = ic('play', 18);
+    });
+  } else {
+    playProfileMusic(file, title, true);
+  }
+}
+
 // Карточка профиля, как в Discord: баннер, аватарка, «пузырь» своего статуса, имя, ник и местоимения.
 // mode: pop — всплывающая, side — справа в беседе, full — полный профиль, preview — в редакторе, self — своя всплывающая
 function cardHtml(u: User, mode: 'pop' | 'side' | 'full' | 'preview' | 'self', body = '') {
   const bubble = u.custom ? `<div class="pc-bubble" ${mode === 'self' ? 'data-act="customst" title="Изменить статус"' : ''}>${emojify(u.custom)}</div>`
     : mode === 'self' ? `<div class="pc-bubble empty" data-act="customst">${ic('plus', 14)}Как настроение?</div>`
     : mode === 'preview' ? '<div class="pc-bubble empty">Свой статус</div>' : '';
+  const musicWidget = u.music ? `
+    <div class="pc-music-widget ${profileAudioTrackId === u.music && profileAudioPlaying ? 'playing' : ''}" data-file="${esc(u.music)}">
+      <button type="button" class="pc-music-btn" data-act="pmusic-toggle" data-file="${esc(u.music)}" data-title="${esc(u.music_title || 'Музыка профиля')}" title="Воспроизвести / Пауза">
+        ${ic(profileAudioTrackId === u.music && profileAudioPlaying ? 'pause' : 'play', 18)}
+      </button>
+      <div class="pc-music-info">
+        <div class="pc-music-title" title="${esc(u.music_title || 'Музыка профиля')}">${esc(u.music_title || 'Музыка профиля')}</div>
+        <div class="pc-music-sub">${ic('music', 12)}<span>Аудиотрек профиля</span></div>
+      </div>
+      <div class="pc-music-eq">
+        <span></span><span></span><span></span><span></span>
+      </div>
+    </div>` : '';
   return `
     <div class="pc m-${mode}">
       <div class="pc-banner" style="${bannerStyle(u)}"></div>
@@ -1688,6 +2378,7 @@ function cardHtml(u: User, mode: 'pop' | 'side' | 'full' | 'preview' | 'self', b
       ${bubble}
       <div class="pc-body">
         <div class="pc-names"><h2>${esc(uname(u))}</h2><div class="pc-u">${esc(u.username)}${u.pronouns ? `<span>•</span>${esc(u.pronouns)}` : ''}</div></div>
+        ${musicWidget}
         ${body}
       </div>
     </div>`;
@@ -1781,6 +2472,7 @@ function mergeUser(u: User) {
 // ---------- всплывающие окна профиля ----------
 let popAnchor: HTMLElement | null = null;
 function closePop() {
+  stopProfileMusic();
   document.querySelector('.pop')?.remove();
   document.querySelector('.pop-sub')?.remove();
   popAnchor = null;
@@ -1912,7 +2604,9 @@ function mutualLine(id: number) {
 // Чужой профиль по щелчку на аватарку или имя
 async function openUserPop(id: number, anchor: HTMLElement) {
   if (popToggled(anchor)) return;
-  if (!userById(id)) return;
+  const u0 = userById(id);
+  if (!u0) return;
+  if (u0.music && u0.id !== S.me?.id) playProfileMusic(u0.music, u0.music_title, false);
   const place = placeFor(anchor);
   const draw = () => {
     const u = userById(id)!;
@@ -1922,13 +2616,17 @@ async function openUserPop(id: number, anchor: HTMLElement) {
   const el = showPop(anchor, draw(), place);
   await loadProfile(id);
   if (!el.isConnected || !userById(id)) return;
+  const u1 = userById(id)!;
+  if (u1.music && u1.id !== S.me?.id && !profileAudioPlaying) playProfileMusic(u1.music, u1.music_title, false);
   el.innerHTML = draw();
   placePop(el, anchor, place);
 }
 
 // Полный профиль: слева карточка, справа общие друзья и группы
 async function openFullProfile(id: number) {
-  if (!userById(id)) return;
+  const u0 = userById(id);
+  if (!u0) return;
+  if (u0.music && u0.id !== S.me?.id) playProfileMusic(u0.music, u0.music_title, false);
   let tab: 'friends' | 'groups' = 'friends';
   const draw = () => {
     const u = userById(id)!;
@@ -1988,31 +2686,62 @@ function customStatusDlg() {
   $('[data-r="0"]', bg).onclick = closeDlg;
 }
 
-// Участники группы: в сети сверху, корона у владельца; владелец может исключать
+// Участники группы: владелец, администраторы, в сети сверху; бейджи тегов и мута; управление для админов
 function renderMembers(box: HTMLElement, g: Group) {
   const me = S.me!;
   const inCall = new Set(g.call);
-  const sorted = [...g.members].sort((a, b) => Number(stOf(b) !== 'offline') - Number(stOf(a) !== 'offline'));
+  const myRole = myGroupRole(g);
+  const canAdmin = isGroupAdmin(g, me.id);
+  const canAdd = g.perms?.add_members !== false || canAdmin;
+  const sorted = [...g.members].sort((a, b) => {
+    if (a.id === g.owner) return -1;
+    if (b.id === g.owner) return 1;
+    const aAdmin = a.role === 'admin';
+    const bAdmin = b.role === 'admin';
+    if (aAdmin && !bAdmin) return -1;
+    if (bAdmin && !aAdmin) return 1;
+    return Number(stOf(b) !== 'offline') - Number(stOf(a) !== 'offline');
+  });
   box.innerHTML = `
     <div class="pf mem">
-      <h4 class="mem-h">Участники — ${g.members.length}</h4>
-      <div class="mem-list">${sorted.map((u) => `
+      <div class="mem-header-row">
+        <h4 class="mem-h">Участники — ${g.members.length}</h4>
+        ${canAdmin ? `<button class="ibtn sm" data-act="gsettings" data-gid="${g.id}" title="Настройки группы">${ic('gear', 16)}</button>` : ''}
+      </div>
+      ${g.description ? `<div class="mem-desc">${esc(g.description)}</div>` : ''}
+      <div class="mem-list">${sorted.map((u) => {
+        const isOwner = g.owner === u.id;
+        const isAdmin = u.role === 'admin' && !isOwner;
+        const muted = isGroupMuted(g, u);
+        const canManageTarget = canAdmin && u.id !== me.id && (g.owner === me.id || (myRole === 'admin' && !isOwner && !isAdmin));
+        return `
         <div class="mem-row ${stOf(u) === 'offline' ? 'off' : ''}" data-act="user" data-id="${u.id}">
           ${avatar(u, 32, true)}
-          <span class="mem-n"><b>${esc(uname(u))}</b>${playing(u) ? `<small>${gameLine(u)}</small>` : u.custom && stOf(u) !== 'offline' ? `<small>${emojify(u.custom)}</small>` : ''}</span>
-          ${g.owner === u.id ? `<span class="mem-own" title="Владелец группы">${ic('crown', 14)}</span>` : ''}
+          <span class="mem-n">
+            <span class="mem-n-top">
+              <b>${esc(uname(u))}</b>
+              ${isOwner ? `<span class="mem-own" title="Владелец группы">${ic('crown', 14)}</span>` : ''}
+              ${isAdmin ? `<span class="mem-adm" title="Администратор группы">${ic('shield', 14)}</span>` : ''}
+              ${u.tag ? `<span class="mem-tag" style="background:${esc(u.tag_color || '#5865f2')}">${esc(u.tag)}</span>` : ''}
+              ${muted ? `<span class="mem-mute" title="В муте (${esc(groupMuteRemaining(u.muted_until))})">${ic('mute', 14)}</span>` : ''}
+            </span>
+            ${playing(u) ? `<small>${gameLine(u)}</small>` : u.custom && stOf(u) !== 'offline' ? `<small>${emojify(u.custom)}</small>` : ''}
+          </span>
           ${inCall.has(u.id) ? `<span class="mem-call" title="В звонке">${ic('volume', 14)}</span>` : ''}
-          ${g.owner === me.id && u.id !== me.id ? `<button class="ibtn sm mem-kick" data-act="gkick" data-gid="${g.id}" data-id="${u.id}" title="Исключить из группы">${ic('close', 14)}</button>` : ''}
-        </div>`).join('')}
+          ${canManageTarget ? `<button class="ibtn sm mem-opt" data-act="gmemopt" data-gid="${g.id}" data-uid="${u.id}" title="Управление участником">${ic('more', 16)}</button>` : ''}
+        </div>`;
+      }).join('')}
       </div>
-      <button class="pf-btn" data-act="gadd" data-id="${g.id}">${ic('addFriend', 18)}Добавить друзей</button>
+      ${canAdd ? `<button class="pf-btn" data-act="gadd" data-id="${g.id}">${ic('addFriend', 18)}Добавить друзей</button>` : ''}
+      ${canAdmin ? `<button class="pf-btn" data-act="gsettings" data-gid="${g.id}">${ic('gear', 18)}Настройки группы</button>` : ''}
       <button class="pf-btn red" data-act="gleave" data-gid="${g.id}">${ic('leave', 18)}Покинуть группу</button>
     </div>`;
 }
 
 // ---------- окна: выбор друзей для группы, подтверждение ----------
-const MAX_GROUP = 10; // как на сервере
+const MAX_GROUP = 50; // как на сервере
 function closeDlg() {
+  stopProfileMusic();
   document.querySelector('.dlg-bg')?.remove();
 }
 function showDlg(cls: string, html: string) {
@@ -2054,7 +2783,7 @@ function openPicker(gid: number, preset: number[] = []) {
   const find = $<HTMLInputElement>('.pk-find', bg);
   const draw = () => {
     const left = room - sel.size;
-    $('.pk-left', bg).textContent = left > 0 ? `Можно добавить ещё ${left} ${plural(left, 'друга', 'друзей', 'друзей')}.` : 'Больше добавить нельзя: в группе не больше 10 участников.';
+    $('.pk-left', bg).textContent = left > 0 ? `Можно добавить ещё ${left} ${plural(left, 'друга', 'друзей', 'друзей')}.` : `Больше добавить нельзя: в группе не больше ${MAX_GROUP} участников.`;
     const f = find.value.trim().toLowerCase();
     const shown = friends.filter((u) => !f || u.username.toLowerCase().includes(f) || uname(u).toLowerCase().includes(f));
     list.innerHTML = shown.map((u) => `
@@ -2124,6 +2853,474 @@ function renameGroup(gid: number) {
   inp.onblur = () => save(true);
 }
 
+const TAG_COLORS = ['#5865f2', '#3ba55c', '#faa61a', '#ed4245', '#eb459e', '#00a8fc', '#9b59b6', '#1abc9c'];
+
+async function uploadGroupIconFile(gid: number, blob: Blob) {
+  let r: Response;
+  try {
+    r = await fetch(`${S.server}/api/groups/icon?group=${gid}`, {
+      method: 'POST', body: blob, signal: AbortSignal.timeout(120000),
+      headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': blob.type },
+    });
+  } catch { throw new Error('Не удалось загрузить иконку: нет связи с сервером'); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'Не удалось загрузить иконку: HTTP ' + r.status);
+  return data as Group;
+}
+
+type GroupBan = { grp: number; uid: number; banned_by: number; reason: string | null; created: number; username: string; display?: string; avatar?: string };
+
+async function openGroupSettings(gid: number, initialTab: 'overview' | 'perms' | 'members' | 'bans' = 'overview') {
+  const g0 = group(gid);
+  if (!g0) return;
+  let tab = initialTab;
+  let memberSearch = '';
+  let bans: GroupBan[] | null = null;
+  let bansLoading = false;
+
+  const isAdmin = isGroupAdmin(g0);
+  const isOwner = g0.owner === S.me?.id;
+  const canEditInfo = isAdmin || g0.perms?.change_info === true;
+
+  let draftName = g0.name || '';
+  let draftDesc = g0.description || '';
+  let draftPerms: GroupPerms = {
+    send_messages: g0.perms?.send_messages !== false,
+    send_media: g0.perms?.send_media !== false,
+    add_members: g0.perms?.add_members !== false,
+    change_info: g0.perms?.change_info === true,
+    pin_messages: g0.perms?.pin_messages !== false,
+  };
+
+  const bg = showDlg('gset-dlg', '<div class="gset-wrap"></div>');
+  const dlg = $('.dlg', bg);
+
+  const fetchBans = async () => {
+    if (!isAdmin || bansLoading) return;
+    bansLoading = true;
+    try {
+      bans = await api(`/api/groups/bans?group=${gid}`);
+    } catch (err) {
+      toast((err as Error).message);
+      bans = [];
+    } finally {
+      bansLoading = false;
+      if (bg.isConnected && tab === 'bans') draw();
+    }
+  };
+
+  const draw = () => {
+    const g = group(gid);
+    if (!g) { closeDlg(); return; }
+    const owner = g.owner === S.me?.id;
+    const admin = isGroupAdmin(g);
+    const editInfo = admin || g.perms?.change_info === true;
+    const permsList: [keyof GroupPerms, string, string][] = [
+      ['send_messages', 'Отправка сообщений', 'Обычные участники могут писать в чат'],
+      ['send_media', 'Отправка фото, видео и файлов', 'Участники могут прикреплять медиа и документы'],
+      ['add_members', 'Приглашение друзей', 'Участники могут добавлять своих друзей в группу'],
+      ['pin_messages', 'Закрепление сообщений', 'Участники могут закреплять и откреплять сообщения'],
+      ['change_info', 'Изменение названия и описания', 'Обычные участники могут менять название и описание группы'],
+    ];
+
+    let bodyHtml = '';
+    if (tab === 'overview') {
+      bodyHtml = `
+        <div class="gset-sec">
+          <div class="gset-icon-row">
+            ${gavatar(g, 72)}
+            <div class="gset-icon-btns">
+              <b>Иконка группы</b>
+              <span>PNG, JPEG, WebP или GIF</span>
+              ${admin ? `<div class="row">
+                <button type="button" class="btn sm" id="gs-icon-pick">${ic('image', 16)}Загрузить</button>
+                ${g.icon ? `<button type="button" class="btn sm sec" id="gs-icon-del">Убрать</button>` : ''}
+              </div>` : ''}
+            </div>
+            <input type="file" id="gs-icon-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+          </div>
+          <label class="fld">
+            <span>Название группы</span>
+            <input id="gs-name" maxlength="100" value="${esc(draftName)}" placeholder="${esc(gname({ ...g, name: '' }))}" ${editInfo ? '' : 'disabled'} spellcheck="false">
+          </label>
+          <label class="fld">
+            <span>Описание группы</span>
+            <textarea id="gs-desc" maxlength="500" rows="3" placeholder="О чём эта группа, правила, ссылки…" ${editInfo ? '' : 'disabled'}>${esc(draftDesc)}</textarea>
+          </label>
+          ${editInfo ? `<div class="gset-save-row"><button type="button" class="btn green" id="gs-save-info">Сохранить изменения</button></div>` : ''}
+          <hr>
+          <div class="gset-danger">
+            ${owner
+              ? `<button type="button" class="btn red" id="gs-delete">${ic('trash', 16)}Удалить группу для всех</button>`
+              : `<button type="button" class="btn red" id="gs-leave">${ic('leave', 16)}Покинуть группу</button>`}
+          </div>
+        </div>`;
+    } else if (tab === 'perms') {
+      bodyHtml = `
+        <div class="gset-sec">
+          <p class="set-hint">Эти настройки определяют, что могут делать обычные участники (на владельца и администраторов ограничения не действуют).</p>
+          ${permsList.map(([k, title, desc]) => `
+            <label class="switch-row">
+              <div><b>${title}</b><span>${desc}</span></div>
+              <input type="checkbox" class="switch" data-perm="${k}" ${draftPerms[k] ? 'checked' : ''}>
+            </label>`).join('')}
+          <div class="gset-save-row"><button type="button" class="btn green" id="gs-save-perms">Сохранить права</button></div>
+        </div>`;
+    } else if (tab === 'members') {
+      const f = memberSearch.trim().toLowerCase();
+      const sorted = [...g.members]
+        .filter((u) => !f || u.username.toLowerCase().includes(f) || uname(u).toLowerCase().includes(f) || (u.tag || '').toLowerCase().includes(f))
+        .sort((a, b) => (a.id === g.owner ? -1 : b.id === g.owner ? 1 : (b.role === 'admin' ? 1 : 0) - (a.role === 'admin' ? 1 : 0)));
+      bodyHtml = `
+        <div class="gset-sec">
+          <div class="gset-mem-top">
+            <input id="gs-mfind" placeholder="Поиск участника…" value="${esc(memberSearch)}" spellcheck="false">
+            ${(g.perms?.add_members !== false || admin) ? `<button type="button" class="btn sm" id="gs-madd">${ic('addFriend', 16)}Добавить</button>` : ''}
+          </div>
+          <div class="gset-mem-list">
+            ${sorted.map((u) => {
+              const uOwner = g.owner === u.id;
+              const uAdmin = u.role === 'admin' && !uOwner;
+              const muted = isGroupMuted(g, u);
+              const canManage = admin && u.id !== S.me?.id && (owner || (!uOwner && !uAdmin));
+              return `
+                <div class="gset-mem-row">
+                  ${avatar(u, 36, true)}
+                  <div class="gset-mem-info">
+                    <div class="gset-mem-name">
+                      <b>${esc(uname(u))}</b>
+                      ${uOwner ? `<span class="mem-own" title="Владелец">${ic('crown', 14)}</span>` : ''}
+                      ${uAdmin ? `<span class="mem-adm" title="Администратор">${ic('shield', 14)}</span>` : ''}
+                      ${u.tag ? `<span class="mem-tag" style="background:${esc(u.tag_color || '#5865f2')}">${esc(u.tag)}</span>` : ''}
+                      ${muted ? `<span class="mem-mute" title="Мут: ${esc(groupMuteRemaining(u.muted_until))}">${ic('mute', 14)}</span>` : ''}
+                    </div>
+                    <small>${esc(u.username)}</small>
+                  </div>
+                  ${canManage ? `<button type="button" class="btn sm sec" data-gmanage="${u.id}">Настроить</button>` : ''}
+                </div>`;
+            }).join('') || '<div class="muted" style="padding:16px;text-align:center">Участники не найдены</div>'}
+          </div>
+        </div>`;
+    } else if (tab === 'bans') {
+      bodyHtml = `
+        <div class="gset-sec">
+          ${bansLoading ? '<div class="muted" style="padding:20px;text-align:center"><span class="spin"></span> Загрузка…</div>'
+            : (bans && bans.length)
+              ? `<div class="gset-mem-list">${bans.map((b) => `
+                  <div class="gset-mem-row">
+                    ${avatar({ id: b.uid, username: b.username, display: b.display, avatar: b.avatar }, 36)}
+                    <div class="gset-mem-info">
+                      <b>${esc(b.display || b.username)}</b>
+                      <small>${esc(b.username)}${b.reason ? ` • Причина: ${esc(b.reason)}` : ''}</small>
+                    </div>
+                    <button type="button" class="btn sm sec" data-gunban="${b.uid}">Разблокировать</button>
+                  </div>`).join('')}</div>`
+              : '<div class="muted" style="padding:24px;text-align:center">Чёрный список пуст</div>'}
+        </div>`;
+    }
+
+    dlg.innerHTML = `
+      <div class="gset-head">
+        <div class="gset-head-title">${gavatar(g, 28)}<h3>Настройки группы</h3></div>
+        <button type="button" class="ibtn" data-gs-close title="Закрыть">${ic('close', 20)}</button>
+      </div>
+      <nav class="gset-tabs">
+        <button type="button" class="${tab === 'overview' ? 'sel' : ''}" data-gtab="overview">Основное</button>
+        ${admin ? `<button type="button" class="${tab === 'perms' ? 'sel' : ''}" data-gtab="perms">Права</button>` : ''}
+        <button type="button" class="${tab === 'members' ? 'sel' : ''}" data-gtab="members">Участники (${g.members.length})</button>
+        ${admin ? `<button type="button" class="${tab === 'bans' ? 'sel' : ''}" data-gtab="bans">Чёрный список</button>` : ''}
+      </nav>
+      <div class="gset-body">${bodyHtml}</div>`;
+
+    $('[data-gs-close]', dlg).onclick = closeDlg;
+    dlg.querySelectorAll<HTMLElement>('[data-gtab]').forEach((b) => {
+      b.onclick = () => {
+        tab = b.dataset.gtab as typeof tab;
+        if (tab === 'bans' && bans === null) fetchBans();
+        draw();
+      };
+    });
+
+    if (tab === 'overview') {
+      const nameEl = $<HTMLInputElement>('#gs-name', dlg);
+      const descEl = $<HTMLTextAreaElement>('#gs-desc', dlg);
+      if (nameEl) nameEl.oninput = () => { draftName = nameEl.value; };
+      if (descEl) descEl.oninput = () => { draftDesc = descEl.value; };
+
+      const iconPick = document.getElementById('gs-icon-pick');
+      const iconFile = $<HTMLInputElement>('#gs-icon-file', dlg);
+      if (iconPick && iconFile) {
+        iconPick.onclick = () => iconFile.click();
+        iconFile.onchange = async () => {
+          const f = iconFile.files?.[0];
+          iconFile.value = '';
+          if (!f) return;
+          const blob = await cropImage(f, 'avatar');
+          if (!blob) return;
+          try {
+            const updated = await uploadGroupIconFile(gid, blob);
+            const idx = S.groups.findIndex((x) => x.id === gid);
+            if (idx >= 0) S.groups[idx] = updated;
+            renderFriends();
+            toast('Иконка группы обновлена');
+          } catch (err) { toast((err as Error).message); }
+          openGroupSettings(gid, 'overview');
+        };
+      }
+      const iconDel = document.getElementById('gs-icon-del');
+      if (iconDel) {
+        iconDel.onclick = async () => {
+          try {
+            const r = await fetch(`${S.server}/api/groups/icon?group=${gid}&remove=1`, {
+              method: 'POST', headers: { Authorization: 'Bearer ' + S.token },
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.error || 'Ошибка');
+            const idx = S.groups.findIndex((x) => x.id === gid);
+            if (idx >= 0) S.groups[idx] = data;
+            renderFriends();
+            draw();
+            toast('Иконка группы удалена');
+          } catch (err) { toast((err as Error).message); }
+        };
+      }
+
+      const saveBtn = document.getElementById('gs-save-info') as HTMLButtonElement | null;
+      if (saveBtn) {
+        saveBtn.onclick = async () => {
+          saveBtn.disabled = true;
+          try {
+            const updated: Group = await api('/api/groups/settings', { group: gid, name: draftName.trim(), description: draftDesc.trim() });
+            const idx = S.groups.findIndex((x) => x.id === gid);
+            if (idx >= 0) S.groups[idx] = updated;
+            renderFriends();
+            renderMessages({ scroll: 'preserve' });
+            toast('Настройки группы сохранены');
+            draw();
+          } catch (err) {
+            toast((err as Error).message);
+            saveBtn.disabled = false;
+          }
+        };
+      }
+
+      const delBtn = document.getElementById('gs-delete');
+      if (delBtn) {
+        delBtn.onclick = async () => {
+          if (await confirmDlg(`Удалить «${gname(g)}»`, 'Группа, история сообщений и файлы в ней будут удалены у всех участников безвозвратно.', 'Удалить группу')) {
+            try {
+              await api('/api/groups/delete', { group: gid });
+              closeDlg();
+              toast('Группа удалена');
+            } catch (err) { toast((err as Error).message); }
+          }
+        };
+      }
+      const leaveBtn = document.getElementById('gs-leave');
+      if (leaveBtn) {
+        leaveBtn.onclick = async () => {
+          if (await confirmDlg(`Покинуть «${gname(g)}»`, 'Вы больше не будете получать сообщения из этой группы.', 'Покинуть группу')) {
+            try {
+              await api('/api/groups/remove', { group: gid });
+              closeDlg();
+            } catch (err) { toast((err as Error).message); }
+          }
+        };
+      }
+    } else if (tab === 'perms') {
+      dlg.querySelectorAll<HTMLInputElement>('[data-perm]').forEach((cb) => {
+        cb.onchange = () => {
+          const k = cb.dataset.perm as keyof GroupPerms;
+          draftPerms[k] = cb.checked;
+        };
+      });
+      const savePerms = $<HTMLButtonElement>('#gs-save-perms', dlg);
+      savePerms.onclick = async () => {
+        savePerms.disabled = true;
+        try {
+          const updated: Group = await api('/api/groups/settings', { group: gid, perms: draftPerms });
+          const idx = S.groups.findIndex((x) => x.id === gid);
+          if (idx >= 0) S.groups[idx] = updated;
+          renderFriends();
+          toast('Права группы обновлены');
+          draw();
+        } catch (err) {
+          toast((err as Error).message);
+          savePerms.disabled = false;
+        }
+      };
+    } else if (tab === 'members') {
+      const mfind = $<HTMLInputElement>('#gs-mfind', dlg);
+      mfind.oninput = () => {
+        memberSearch = mfind.value;
+        const pos = mfind.selectionStart ?? memberSearch.length;
+        draw();
+        const nf = document.getElementById('gs-mfind') as HTMLInputElement | null;
+        if (nf) { nf.focus(); nf.setSelectionRange(pos, pos); }
+      };
+      document.getElementById('gs-madd')?.addEventListener('click', () => openPicker(gid));
+      dlg.querySelectorAll<HTMLElement>('[data-gmanage]').forEach((b) => {
+        b.onclick = () => openGroupMemberDialog(gid, Number(b.dataset.gmanage));
+      });
+    } else if (tab === 'bans') {
+      dlg.querySelectorAll<HTMLElement>('[data-gunban]').forEach((b) => {
+        b.onclick = async () => {
+          const uid = Number(b.dataset.gunban);
+          try {
+            const res = await api('/api/groups/unban', { group: gid, user: uid });
+            bans = res.bans || [];
+            toast('Пользователь разблокирован');
+            draw();
+          } catch (err) { toast((err as Error).message); }
+        };
+      });
+    }
+  };
+
+  if (tab === 'bans' && isAdmin) fetchBans();
+  if (!canEditInfo && tab === 'overview') void isOwner;
+  draw();
+}
+
+function openGroupMemberDialog(gid: number, uid: number) {
+  const g = group(gid);
+  const u = g?.members.find((m) => m.id === uid);
+  if (!g || !u || !S.me) return;
+  const isOwner = g.owner === S.me.id;
+  const isAdmin = isGroupAdmin(g);
+  if (!isAdmin || uid === S.me.id) return;
+  const targetOwner = g.owner === uid;
+  const targetAdmin = u.role === 'admin' && !targetOwner;
+  if (targetOwner || (targetAdmin && !isOwner)) return toast('Недостаточно прав для управления этим участником');
+
+  let tagVal = u.tag || '';
+  let tagColor = u.tag_color || '#5865f2';
+  const muted = isGroupMuted(g, u);
+
+  const bg = showDlg('gmem-dlg', `
+    <div class="gset-head">
+      <div class="gset-head-title">${avatar(u, 32, true)}<div><h3>${esc(uname(u))}</h3><small class="muted">${esc(u.username)}</small></div></div>
+      <button type="button" class="ibtn" data-r="0">${ic('close', 20)}</button>
+    </div>
+    <div class="gmem-sec">
+      <label class="fld"><span>Тег участника в группе</span>
+        <input id="gm-tag" maxlength="32" value="${esc(tagVal)}" placeholder="Например: Модератор, Друг…" spellcheck="false">
+      </label>
+      <div class="tag-colors">
+        ${TAG_COLORS.map((c) => `<button type="button" class="tc-sw ${tagColor.toLowerCase() === c ? 'on' : ''}" data-tc="${c}" style="background:${c}"></button>`).join('')}
+        <input type="color" id="gm-tcolor" value="${esc(tagColor)}" title="Свой цвет">
+      </div>
+      <div class="row">
+        <button type="button" class="btn sm" id="gm-tag-save">Сохранить тег</button>
+        ${u.tag ? `<button type="button" class="btn sm sec" id="gm-tag-clear">Убрать тег</button>` : ''}
+      </div>
+    </div>
+    ${isOwner ? `
+      <hr>
+      <div class="gmem-sec">
+        <div class="gmem-row-act">
+          <div><b>Права администратора</b><span>Может настраивать группу, банить и мутить обычных участников</span></div>
+          <button type="button" class="btn sm ${targetAdmin ? 'sec' : ''}" id="gm-role">${targetAdmin ? 'Снять админку' : 'Назначить админом'}</button>
+        </div>
+      </div>` : ''}
+    <hr>
+    <div class="gmem-sec">
+      <b>Мут (запрет писать в чат)</b>
+      ${muted ? `<p class="set-hint">Сейчас в муте ещё ${esc(groupMuteRemaining(u.muted_until))}</p>` : ''}
+      <div class="mute-grid">
+        <button type="button" class="btn sm sec" data-mute="300">5 мин</button>
+        <button type="button" class="btn sm sec" data-mute="900">15 мин</button>
+        <button type="button" class="btn sm sec" data-mute="3600">1 час</button>
+        <button type="button" class="btn sm sec" data-mute="86400">1 день</button>
+        <button type="button" class="btn sm sec" data-mute="604800">7 дней</button>
+        ${muted ? `<button type="button" class="btn sm green" data-mute="0">Снять мут</button>` : ''}
+      </div>
+    </div>
+    <hr>
+    <div class="gmem-sec gmem-danger">
+      <div class="row">
+        <button type="button" class="btn sm sec" id="gm-kick">${ic('leave', 16)}Исключить</button>
+        <button type="button" class="btn sm red" id="gm-ban">${ic('ban', 16)}Заблокировать</button>
+        ${isOwner ? `<button type="button" class="btn sm sec" id="gm-transfer">${ic('crown', 16)}Передать создателя</button>` : ''}
+      </div>
+    </div>`);
+
+  $('[data-r="0"]', bg).onclick = closeDlg;
+  const tagInp = $<HTMLInputElement>('#gm-tag', bg);
+  const colorInp = $<HTMLInputElement>('#gm-tcolor', bg);
+  tagInp.oninput = () => { tagVal = tagInp.value; };
+  const setTagColor = (c: string) => {
+    tagColor = c;
+    colorInp.value = c;
+    bg.querySelectorAll<HTMLElement>('.tc-sw').forEach((s) => s.classList.toggle('on', s.dataset.tc?.toLowerCase() === c.toLowerCase()));
+  };
+  bg.querySelectorAll<HTMLElement>('.tc-sw').forEach((s) => { s.onclick = () => setTagColor(s.dataset.tc!); });
+  colorInp.oninput = () => setTagColor(colorInp.value);
+
+  const saveTag = async (tag: string) => {
+    try {
+      await api('/api/groups/member/tag', { group: gid, user: uid, tag, color: tagColor });
+      await loadGroups();
+      toast(tag ? 'Тег обновлён' : 'Тег убран');
+      closeDlg();
+    } catch (err) { toast((err as Error).message); }
+  };
+  $('#gm-tag-save', bg).onclick = () => saveTag(tagVal.trim());
+  document.getElementById('gm-tag-clear')?.addEventListener('click', () => saveTag(''));
+
+  document.getElementById('gm-role')?.addEventListener('click', async () => {
+    try {
+      await api('/api/groups/member/role', { group: gid, user: uid, role: targetAdmin ? 'member' : 'admin' });
+      await loadGroups();
+      toast(targetAdmin ? 'Права администратора сняты' : 'Участник назначен администратором');
+      closeDlg();
+    } catch (err) { toast((err as Error).message); }
+  });
+
+  bg.querySelectorAll<HTMLElement>('[data-mute]').forEach((b) => {
+    b.onclick = async () => {
+      const duration = Number(b.dataset.mute);
+      try {
+        await api('/api/groups/member/mute', { group: gid, user: uid, duration });
+        await loadGroups();
+        toast(duration > 0 ? 'Участник замучен' : 'Мут снят');
+        closeDlg();
+      } catch (err) { toast((err as Error).message); }
+    };
+  });
+
+  $('#gm-kick', bg).onclick = async () => {
+    if (await confirmDlg('Исключить участника', `Удалить ${uname(u)} из группы «${gname(g)}»?`, 'Исключить')) {
+      try {
+        await api('/api/groups/remove', { group: gid, user: uid });
+        await loadGroups();
+        closeDlg();
+      } catch (err) { toast((err as Error).message); }
+    }
+  };
+
+  $('#gm-ban', bg).onclick = async () => {
+    if (await confirmDlg('Заблокировать в группе', `Заблокировать ${uname(u)} в группе «${gname(g)}»? Участник будет удалён и не сможет вернуться, пока его не разблокируют.`, 'Заблокировать')) {
+      try {
+        await api('/api/groups/member/ban', { group: gid, user: uid });
+        await loadGroups();
+        closeDlg();
+      } catch (err) { toast((err as Error).message); }
+    }
+  };
+
+  document.getElementById('gm-transfer')?.addEventListener('click', async () => {
+    if (await confirmDlg('Передать права создателя', `Передать владение группой «${gname(g)}» участнику ${uname(u)}? Вы станете администратором.`, 'Передать')) {
+      try {
+        await api('/api/groups/transfer', { group: gid, user: uid });
+        await loadGroups();
+        toast(`Права создателя переданы ${uname(u)}`);
+        closeDlg();
+      } catch (err) { toast((err as Error).message); }
+    }
+  });
+}
+
 // ---------- realtime ----------
 function connectWs() {
   const ws = new WebSocket(S.server.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(S.token));
@@ -2138,6 +3335,8 @@ function connectWs() {
     if (P.conv) wsSend({ type: 'party_join', conv: P.conv });
     const ck = convKey();
     if (ck) wsSend({ type: 'party_peek', conv: ck });
+    const c = conv();
+    if (c) syncConv(c);
     procsSent = '';
     scanGames();
   };
@@ -2181,8 +3380,12 @@ function onEvent(ev: any) {
     case 'message': {
       const m: Msg = ev.msg;
       const key = msgKey(m);
-      if (S.msgs.has(key)) S.msgs.get(key)!.push(m);
-      if (convKey() === key) renderMessages();
+      if (S.msgs.has(key)) {
+        const list = S.msgs.get(key)!;
+        if (!list.some((x) => x.id === m.id)) list.push(m);
+        cacheMsgs(key, list);
+      }
+      if (convKey() === key) renderMessages({ scroll: 'auto' });
       else if (m.sender !== S.me!.id) { S.unread.set(key, (S.unread.get(key) || 0) + 1); renderFriends(); }
       // как в Discord: молчим про открытую беседу, пока окно в фокусе, и в «Не беспокоить»
       if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && !(convKey() === key && document.hasFocus() && !document.hidden)) sfx('message');
@@ -2194,9 +3397,37 @@ function onEvent(ev: any) {
       const list = S.msgs.get(key);
       if (list) {
         const i = list.findIndex((m) => m.id === ev.id);
-        if (i >= 0) list.splice(i, 1);
+        if (i >= 0) { list.splice(i, 1); cacheMsgs(key, list); }
       }
-      if (convKey() === key) { const st = msgStick; const box = document.getElementById('msgs'); const top = box?.scrollTop ?? 0; renderMessages(); if (!st && box) { box.scrollTop = top; msgStick = false; } }
+      const pins = S.pins.get(key);
+      if (pins) {
+        const pi = pins.findIndex((m) => m.id === ev.id);
+        if (pi >= 0) { pins.splice(pi, 1); if (convKey() === key) renderPinBar(); }
+      }
+      if (convKey() === key) renderMessages({ scroll: 'preserve' });
+      break;
+    }
+    case 'message_pin': {
+      const key = ev.grp ? 'g' + ev.grp : 'u' + (ev.sender === S.me!.id ? ev.peer : ev.sender);
+      const list = S.msgs.get(key);
+      if (list) {
+        const target = list.find((m) => m.id === ev.id);
+        if (target) {
+          target.pinned_at = ev.pinned_at || null;
+          target.pinned_by = ev.pinned_by || null;
+          if (ev.msg?.pinned_by_name) target.pinned_by_name = ev.msg.pinned_by_name;
+          cacheMsgs(key, list);
+        }
+      }
+      let pins = S.pins.get(key) || [];
+      pins = pins.filter((m) => m.id !== ev.id);
+      if (ev.pinned_at && ev.msg) pins.unshift(ev.msg);
+      pins.sort((a, b) => (b.pinned_at || 0) - (a.pinned_at || 0) || b.id - a.id);
+      S.pins.set(key, pins);
+      if (convKey() === key) {
+        renderPinBar();
+        renderMessages({ scroll: 'preserve' });
+      }
       break;
     }
     case 'friends': loadFriends(); break;
@@ -2219,7 +3450,7 @@ function onEvent(ev: any) {
     case 'user':
       mergeUser(ev.user);
       renderFriends();
-      renderMessages();
+      renderMessages({ scroll: 'preserve' });
       if (C.state !== 'idle') renderPeople();
       break;
     // свой профиль или статус поменяли (в том числе на другом устройстве)

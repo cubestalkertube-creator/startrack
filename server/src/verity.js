@@ -380,7 +380,7 @@ export function initVerity(db, { addColumn, push, userFacts }) {
       const chats = vq.chats.all(me.id);
       const want = Number(url.searchParams.get('chat')) || 0;
       const c = want ? chatOf(me, want) : chats[0];
-      return { chats, chat: c?.id || 0, messages: c ? vq.history.all(c.id, 200).map(out) : [], ...view(moodOf(me.id)) };
+      return { chats, chat: c?.id || 0, messages: c ? vq.history.all(c.id, 1000).map(out) : [], ...view(moodOf(me.id)) };
     },
     'POST /api/verity/chats': async (me, b) => {
       const now = Date.now();

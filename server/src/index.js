@@ -18,7 +18,7 @@ const LK_KEY = process.env.LIVEKIT_API_KEY || 'devkey';
 const LK_SECRET = process.env.LIVEKIT_API_SECRET || 'secret';
 // API LiveKit с этой же машины (LIVEKIT_URL — публичный адрес для клиентов)
 const lk = new RoomServiceClient(process.env.LIVEKIT_API_HOST || 'http://127.0.0.1:7880', LK_KEY, LK_SECRET);
-const MAX_GROUP = 10; // участников в группе, как в Discord
+const MAX_GROUP = 50; // участников в группе, как в Discord
 
 const FILES_DIR = path.join(DATA_DIR, 'files');
 const MAX_FILE = 500 * 1024 * 1024;
@@ -29,6 +29,7 @@ const RINGTONE = path.join(DATA_DIR, 'ringtone.mp3');
 const db = new DatabaseSync(path.join(DATA_DIR, 'startrack.db'));
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL COLLATE NOCASE,
@@ -69,11 +70,28 @@ addColumn('messages', 'file', 'TEXT');
 // сообщения группы: recipient = 0, grp = id группы; kind — системное сообщение (create/add/leave/kick/rename/call)
 addColumn('messages', 'grp', 'INTEGER');
 addColumn('messages', 'kind', 'TEXT');
+addColumn('messages', 'pinned_at', 'INTEGER');
+addColumn('messages', 'pinned_by', 'INTEGER');
+addColumn('messages', 'album', 'TEXT');
 addColumn('files', 'grp', 'INTEGER');
 db.exec('CREATE INDEX IF NOT EXISTS messages_grp ON messages (grp, id)');
+db.exec('CREATE INDEX IF NOT EXISTS messages_album ON messages (album)');
+db.exec('CREATE INDEX IF NOT EXISTS messages_pin_grp ON messages (grp, pinned_at)');
 // профиль как в Discord: отображаемое имя, «обо мне», местоимения, свой статус («пузырь» у аватарки),
 // аватарка и баннер (файлы в DATA_DIR/avatars) или цвет баннера; status — выбранный онлайн-статус
 for (const col of ['display', 'bio', 'pronouns', 'custom', 'avatar', 'banner', 'bcolor', 'status']) addColumn('users', col, 'TEXT');
+// музыка в профиле и версия пользовательского соглашения
+addColumn('users', 'music', 'TEXT');
+addColumn('users', 'music_title', 'TEXT');
+addColumn('users', 'tos_ver', 'INTEGER NOT NULL DEFAULT 0');
+// расширенные настройки и права групп в стиле Discord
+addColumn('groups', 'icon', 'TEXT');
+addColumn('groups', 'description', 'TEXT');
+addColumn('groups', 'perms', 'TEXT');
+addColumn('group_members', 'role', "TEXT NOT NULL DEFAULT 'member'");
+addColumn('group_members', 'tag', 'TEXT');
+addColumn('group_members', 'tag_color', 'TEXT');
+addColumn('group_members', 'muted_until', 'INTEGER NOT NULL DEFAULT 0');
 // sha256 гифки во вложении: по нему клиент видит, что она уже в избранном
 addColumn('files', 'gif', 'TEXT');
 db.exec(`
@@ -88,6 +106,13 @@ db.exec(`
     file TEXT NOT NULL, vol REAL NOT NULL, created INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS sounds_uid ON sounds (uid);
+  -- чёрный список групп (баны)
+  CREATE TABLE IF NOT EXISTS group_bans (
+    grp INTEGER NOT NULL, uid INTEGER NOT NULL, banned_by INTEGER NOT NULL,
+    reason TEXT, created INTEGER NOT NULL,
+    PRIMARY KEY (grp, uid)
+  );
+  CREATE INDEX IF NOT EXISTS group_bans_grp ON group_bans (grp);
   -- журнал действий админа
   CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL,
@@ -109,13 +134,14 @@ const MAX_GIF = 25 * 1024 * 1024;
 const MAX_GIFS = 500; // избранных гифок у одного человека
 const MAX_SOUND = 1024 * 1024;
 const MAX_SOUNDS = 50;
+const MAX_MUSIC = 15 * 1024 * 1024; // трек в профиле до 15 МБ
 const SOUND_EXT = { 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg' };
 const MAX_IMAGE = 8 * 1024 * 1024;
 const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 const STATUSES = ['online', 'idle', 'dnd', 'invisible'];
 
 // поля пользователя, которые видят другие
-const PUB = ['id', 'username', 'display', 'bio', 'pronouns', 'custom', 'avatar', 'banner', 'bcolor', 'status', 'created'];
+const PUB = ['id', 'username', 'display', 'bio', 'pronouns', 'custom', 'avatar', 'banner', 'bcolor', 'status', 'created', 'music', 'music_title', 'tos_ver'];
 const cols = (t) => PUB.map((c) => `${t}.${c}`).join(', ');
 
 const q = {
@@ -137,21 +163,48 @@ const q = {
     SELECT f.a, f.b, f.status AS rel, ${cols('u')} FROM friends f
     JOIN users u ON u.id = CASE WHEN f.a = ? THEN f.b ELSE f.a END
     WHERE f.a = ? OR f.b = ?`),
-  addMsg: db.prepare('INSERT INTO messages (sender, recipient, text, created, file, grp, kind) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+  addMsg: db.prepare('INSERT INTO messages (sender, recipient, text, created, file, grp, kind, album) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
   msg: db.prepare('SELECT * FROM messages WHERE id = ?'),
+  msgFull: db.prepare(`
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name,
+      f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif
+    FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
+    WHERE m.id = ?`),
+  pinMsg: db.prepare('UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE id = ?'),
   delMsg: db.prepare('DELETE FROM messages WHERE id = ?'),
   delFile: db.prepare('DELETE FROM files WHERE id = ?'),
   history: db.prepare(`
-    SELECT m.*, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
-    LEFT JOIN files f ON f.id = m.file
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.id < ?
-    ORDER BY m.id DESC LIMIT 50`),
+    ORDER BY m.id DESC LIMIT ?`),
+  historyAfter: db.prepare(`
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
+    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.id > ?
+    ORDER BY m.id ASC LIMIT ?`),
+  pinnedDm: db.prepare(`
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
+    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.pinned_at IS NOT NULL
+    ORDER BY m.pinned_at DESC, m.id DESC`),
   // в группе показываем и ник автора: он мог уже выйти из группы
   groupHistory: db.prepare(`
-    SELECT m.*, u.username AS sname, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
-    LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.grp = ? AND m.id < ?
-    ORDER BY m.id DESC LIMIT 50`),
+    ORDER BY m.id DESC LIMIT ?`),
+  groupHistoryAfter: db.prepare(`
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
+    WHERE m.grp = ? AND m.id > ?
+    ORDER BY m.id ASC LIMIT ?`),
+  pinnedGroup: db.prepare(`
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
+    WHERE m.grp = ? AND m.pinned_at IS NOT NULL
+    ORDER BY m.pinned_at DESC, m.id DESC`),
   addFile: db.prepare('INSERT INTO files (id, sender, recipient, name, size, type, w, h, created, grp, gif) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   file: db.prepare('SELECT * FROM files WHERE id = ?'),
   setFileGif: db.prepare('UPDATE files SET gif = ? WHERE id = ?'),
@@ -169,23 +222,46 @@ const q = {
   delSound: db.prepare('DELETE FROM sounds WHERE id = ?'),
   group: db.prepare('SELECT * FROM groups WHERE id = ?'),
   groupsOf: db.prepare('SELECT g.* FROM groups g JOIN group_members m ON m.grp = g.id WHERE m.uid = ? ORDER BY g.id'),
-  members: db.prepare(`SELECT ${cols('u')} FROM group_members m JOIN users u ON u.id = m.uid WHERE m.grp = ? ORDER BY m.joined, m.uid`),
+  members: db.prepare(`
+    SELECT ${cols('u')}, m.role, m.tag, m.tag_color, m.muted_until, m.joined
+    FROM group_members m JOIN users u ON u.id = m.uid
+    WHERE m.grp = ? ORDER BY m.joined, m.uid`),
   isMember: db.prepare('SELECT 1 FROM group_members WHERE grp = ? AND uid = ?'),
+  groupMember: db.prepare('SELECT * FROM group_members WHERE grp = ? AND uid = ?'),
   coMembers: db.prepare('SELECT DISTINCT b.uid FROM group_members a JOIN group_members b ON b.grp = a.grp AND b.uid != a.uid WHERE a.uid = ?'),
   addGroup: db.prepare('INSERT INTO groups (name, owner, created) VALUES (?, ?, ?)'),
   addMember: db.prepare('INSERT OR IGNORE INTO group_members (grp, uid, joined) VALUES (?, ?, ?)'),
   delMember: db.prepare('DELETE FROM group_members WHERE grp = ? AND uid = ?'),
   setOwner: db.prepare('UPDATE groups SET owner = ? WHERE id = ?'),
   rename: db.prepare('UPDATE groups SET name = ? WHERE id = ?'),
+  setGroupSettings: db.prepare('UPDATE groups SET name = ?, description = ?, perms = ? WHERE id = ?'),
+  setGroupIcon: db.prepare('UPDATE groups SET icon = ? WHERE id = ?'),
+  setMemberRole: db.prepare('UPDATE group_members SET role = ? WHERE grp = ? AND uid = ?'),
+  setMemberTag: db.prepare('UPDATE group_members SET tag = ?, tag_color = ? WHERE grp = ? AND uid = ?'),
+  setMemberMute: db.prepare('UPDATE group_members SET muted_until = ? WHERE grp = ? AND uid = ?'),
+  groupBans: db.prepare(`
+    SELECT b.*, u.username, u.display, u.avatar
+    FROM group_bans b JOIN users u ON u.id = b.uid
+    WHERE b.grp = ? ORDER BY b.created DESC`),
+  isBanned: db.prepare('SELECT 1 FROM group_bans WHERE grp = ? AND uid = ?'),
+  addBan: db.prepare('INSERT OR REPLACE INTO group_bans (grp, uid, banned_by, reason, created) VALUES (?, ?, ?, ?, ?)'),
+  delBan: db.prepare('DELETE FROM group_bans WHERE grp = ? AND uid = ?'),
+  delGroupBansForGroup: db.prepare('DELETE FROM group_bans WHERE grp = ?'),
   groupFiles: db.prepare('SELECT id FROM files WHERE grp = ?'),
   delGroup: db.prepare('DELETE FROM groups WHERE id = ?'),
   delGroupMsgs: db.prepare('DELETE FROM messages WHERE grp = ?'),
   delGroupFiles: db.prepare('DELETE FROM files WHERE grp = ?'),
+  setTosVer: db.prepare('UPDATE users SET tos_ver = ? WHERE id = ?'),
+  setMusic: db.prepare('UPDATE users SET music = ?, music_title = ? WHERE id = ?'),
 };
 
 const msgOut = (m) => ({
   id: m.id, sender: m.sender, recipient: m.recipient, text: m.text, created: m.created,
   file: m.file ? { id: m.file, name: m.fname, size: m.fsize, type: m.ftype, w: m.fw, h: m.fh, gif: m.fgif || null } : null,
+  album: m.album || null,
+  pinned_at: m.pinned_at || null,
+  pinned_by: m.pinned_by || null,
+  ...(m.pinned_by_name ? { pinned_by_name: m.pinned_by_name } : {}),
   ...(m.grp ? { grp: m.grp, kind: m.kind || null, sname: m.sname } : {}),
 });
 
@@ -244,6 +320,7 @@ function pub(u) {
   return {
     id: u.id, username: u.username, display: u.display || '', bio: u.bio || '', pronouns: u.pronouns || '',
     custom: u.custom || '', avatar: u.avatar || '', banner: u.banner || '', bcolor: u.bcolor || '',
+    music: u.music || '', music_title: u.music_title || '', tos_ver: u.tos_ver || 0,
     created: u.created, status, online: status !== 'offline',
     game: status === 'offline' ? null : gameOf(u.id),
   };
@@ -441,10 +518,38 @@ const memberIds = (gid) => q.members.all(gid).map((u) => u.id);
 function pushGroup(gid, event) {
   for (const id of memberIds(gid)) push(id, event);
 }
+function parsePerms(p) {
+  const def = { send_messages: true, send_media: true, add_members: true, change_info: false, pin_messages: true };
+  try {
+    if (p) return { ...def, ...JSON.parse(p) };
+  } catch {}
+  return def;
+}
+function isGroupAdmin(g, uid) {
+  if (g.owner === uid) return true;
+  const m = q.groupMember.get(g.id, uid);
+  return m && m.role === 'admin';
+}
+function isMuted(gid, uid) {
+  const m = q.groupMember.get(gid, uid);
+  return !!(m && Number(m.muted_until) > Date.now());
+}
 function groupView(g) {
+  const membersRaw = q.members.all(g.id);
+  const now = Date.now();
   return {
-    id: g.id, name: g.name, owner: g.owner, call: callUsers(g.id),
-    members: q.members.all(g.id).map(pub),
+    id: g.id, name: g.name, owner: g.owner,
+    icon: g.icon || '', description: g.description || '', perms: parsePerms(g.perms),
+    call: callUsers(g.id),
+    members: membersRaw.map((m) => ({
+      ...pub(m),
+      role: m.id === g.owner ? 'owner' : (m.role || 'member'),
+      tag: m.tag || '',
+      tag_color: m.tag_color || '',
+      muted_until: Number(m.muted_until) || 0,
+      is_muted: (Number(m.muted_until) || 0) > now,
+      joined: Number(m.joined) || 0,
+    })),
   };
 }
 function memberGroup(me, gid) {
@@ -453,10 +558,10 @@ function memberGroup(me, gid) {
   return g;
 }
 // Сообщение в группу (и системное: «X добавил(а) Y» и т.п.) — всем участникам через WebSocket
-function groupMsg(gid, sender, text, kind = null, file = null) {
+function groupMsg(gid, sender, text, kind = null, file = null, album = null) {
   const created = Date.now();
-  const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind);
-  const msg = { id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, grp: gid, kind, sname: sender.username };
+  const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind, album);
+  const msg = { id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, album, pinned_at: null, pinned_by: null, grp: gid, kind, sname: sender.username };
   pushGroup(gid, { type: 'message', msg });
   return msg;
 }
@@ -471,7 +576,10 @@ function pickFriends(me, ids, already = []) {
   return out;
 }
 function dropGroup(gid) {
+  const g = q.group.get(gid);
+  if (g?.icon) fs.rmSync(path.join(AVATARS_DIR, g.icon), { force: true });
   for (const f of q.groupFiles.all(gid)) fs.rmSync(path.join(FILES_DIR, f.id), { force: true });
+  q.delGroupBansForGroup.run(gid);
   q.delGroupFiles.run(gid);
   q.delGroupMsgs.run(gid);
   q.delGroup.run(gid);
@@ -539,8 +647,10 @@ const routes = {
     const username = String(b.username || '').trim();
     if (!/^[\p{L}\d_.-]{2,32}$/u.test(username)) throw [400, 'Ник: 2-32 символа, буквы/цифры/_.-'];
     if (String(b.password || '').length < 6) throw [400, 'Пароль минимум 6 символов'];
+    if (!b.tos_agreed) throw [400, 'Необходимо подтвердить согласие с Пользовательским соглашением'];
     if (q.userByName.get(username)) throw [409, 'Ник занят'];
     const id = Number(q.addUser.run(username, hashPass(b.password), Date.now()).lastInsertRowid);
+    q.setTosVer.run(1, id);
     q.seen.run(Date.now(), id);
     return { token: sign(id), user: selfView(q.userById.get(id)) };
   },
@@ -588,6 +698,27 @@ const routes = {
     push(me.id, { type: 'me', user: view });
     return view;
   },
+  'POST /api/me/accept_tos': async (me, b) => {
+    const ver = Math.max(1, Number(b.ver) || 1);
+    q.setTosVer.run(ver, me.id);
+    me.tos_ver = ver;
+    pushProfile(me.id);
+    return { ok: true, tos_ver: ver };
+  },
+  'POST /api/me/music/delete': async (me) => {
+    const u = q.userById.get(me.id);
+    if (u.music) fs.rmSync(path.join(SOUNDS_DIR, u.music), { force: true });
+    q.setMusic.run(null, null, me.id);
+    pushProfile(me.id);
+    return selfView(q.userById.get(me.id));
+  },
+  'POST /api/me/music/title': async (me, b) => {
+    const title = String(b.title || '').trim().slice(0, 100);
+    const u = q.userById.get(me.id);
+    q.setMusic.run(u.music || null, title || null, me.id);
+    pushProfile(me.id);
+    return selfView(q.userById.get(me.id));
+  },
   // Профиль другого человека: друга, участника общей группы или того, с кем есть заявка в друзья
   'GET /api/users/profile': async (me, _b, url) => {
     const id = Number(url.searchParams.get('id'));
@@ -627,8 +758,13 @@ const routes = {
   },
   'GET /api/dm/messages': async (me, _b, url) => {
     const peer = Number(url.searchParams.get('peer'));
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
+    if (url.searchParams.has('after')) {
+      const after = Number(url.searchParams.get('after')) || 0;
+      return q.historyAfter.all(me.id, peer, peer, me.id, after, Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 200))).map(msgOut);
+    }
     const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
-    return q.history.all(me.id, peer, peer, me.id, before).reverse().map(msgOut);
+    return q.history.all(me.id, peer, peer, me.id, before, limit).reverse().map(msgOut);
   },
   'POST /api/dm/messages': async (me, b) => {
     const peer = Number(b.peer);
@@ -636,17 +772,64 @@ const routes = {
     if (!text) throw [400, 'Пустое сообщение'];
     if (!isFriend(me.id, peer)) throw [403, 'Писать можно только друзьям'];
     const created = Date.now();
-    const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null);
-    const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null };
+    const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null, null);
+    const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null, album: null, pinned_at: null, pinned_by: null };
     push(peer, { type: 'message', msg });
     push(me.id, { type: 'message', msg });
     return msg;
   },
-  // Удалить своё сообщение у всех (вместе с вложением)
+  'GET /api/messages/pinned': async (me, _b, url) => {
+    const gid = Number(url.searchParams.get('group')) || 0;
+    if (gid) {
+      const g = memberGroup(me, gid);
+      return q.pinnedGroup.all(g.id).map(msgOut);
+    }
+    const peer = Number(url.searchParams.get('peer'));
+    if (!peer) throw [400, 'Не указана беседа'];
+    return q.pinnedDm.all(me.id, peer, peer, me.id).map(msgOut);
+  },
+  'POST /api/messages/pin': async (me, b) => {
+    const m = q.msg.get(Number(b.id));
+    if (!m || m.kind) throw [404, 'Сообщение не найдено'];
+    const wantPin = b.pinned !== false;
+    if (m.grp) {
+      const g = memberGroup(me, m.grp);
+      if (isMuted(g.id, me.id)) throw [403, 'Вы замучены в этой группе'];
+      const perms = parsePerms(g.perms);
+      if (!perms.pin_messages && !isGroupAdmin(g, me.id)) {
+        throw [403, 'Закреплять сообщения могут только администраторы группы'];
+      }
+    } else {
+      if (m.sender !== me.id && m.recipient !== me.id) throw [403, 'Нет доступа к сообщению'];
+      const peer = m.sender === me.id ? m.recipient : m.sender;
+      if (!isFriend(me.id, peer)) throw [403, 'Закреплять сообщения можно только в чате с другом'];
+    }
+    const pinnedAt = wantPin ? Date.now() : null;
+    const pinnedBy = wantPin ? me.id : null;
+    q.pinMsg.run(pinnedAt, pinnedBy, m.id);
+    const full = msgOut(q.msgFull.get(m.id));
+    if (m.grp && wantPin) {
+      const preview = (full.text || (full.file ? '📎 ' + full.file.name : '')).replace(/\s+/g, ' ').trim().slice(0, 60);
+      groupMsg(m.grp, me, `${m.id}:${preview}`, 'pin');
+    }
+    const event = { type: 'message_pin', id: m.id, grp: m.grp || null, peer: m.grp ? null : m.recipient, sender: m.sender, pinned_at: pinnedAt, pinned_by: pinnedBy, msg: full };
+    if (m.grp) pushGroup(m.grp, event);
+    else { push(m.recipient, event); push(m.sender, event); }
+    return { ok: true, msg: full };
+  },
+  // Удалить сообщение: своё или любое в группе (если админ/владелец)
   'POST /api/messages/delete': async (me, b) => {
     const m = q.msg.get(Number(b.id));
-    if (!m || m.sender !== me.id || m.kind) throw [404, 'Сообщение не найдено'];
-    if (m.grp && !isMember(m.grp, me.id)) throw [404, 'Сообщение не найдено'];
+    if (!m || m.kind) throw [404, 'Сообщение не найдено'];
+    if (m.grp) {
+      const g = q.group.get(m.grp);
+      if (!g || !isMember(m.grp, me.id)) throw [404, 'Сообщение не найдено'];
+      if (m.sender !== me.id && !isGroupAdmin(g, me.id)) {
+        throw [403, 'Удалять чужие сообщения могут только администраторы группы'];
+      }
+    } else {
+      if (m.sender !== me.id) throw [403, 'Нельзя удалить чужое сообщение'];
+    }
     q.delMsg.run(m.id);
     if (m.file) {
       q.delFile.run(m.file);
@@ -670,12 +853,21 @@ const routes = {
     pushGroup(gid, { type: 'groups' });
     return groupView(q.group.get(gid));
   },
-  // Любой участник может добавить в группу своих друзей
+  // Добавление друзей в группу (с учётом прав и чёрного списка)
   'POST /api/groups/add': async (me, b) => {
     const g = memberGroup(me, b.group);
+    const perms = parsePerms(g.perms);
+    if (!perms.add_members && !isGroupAdmin(g, me.id)) {
+      throw [403, 'Приглашение участников отключено администратором группы'];
+    }
     const ids = memberIds(g.id);
     const users = pickFriends(me, b.users, ids);
     if (!users.length) throw [400, 'Выберите друзей'];
+    for (const u of users) {
+      if (q.isBanned.get(g.id, u.id)) {
+        throw [403, `Пользователь ${u.username} заблокирован в этой группе`];
+      }
+    }
     if (ids.length + users.length > MAX_GROUP) throw [400, `В группе не больше ${MAX_GROUP} участников`];
     for (const u of users) {
       q.addMember.run(g.id, u.id, Date.now());
@@ -684,12 +876,19 @@ const routes = {
     pushGroup(g.id, { type: 'groups' });
     return groupView(g);
   },
-  // Выйти самому или исключить участника (исключать может только владелец)
+  // Выйти самому или исключить участника (админы могут кикать обычных участников, владелец — всех)
   'POST /api/groups/remove': async (me, b) => {
     const g = memberGroup(me, b.group);
     const uid = Number(b.user) || me.id;
     const self = uid === me.id;
-    if (!self && g.owner !== me.id) throw [403, 'Исключать может только владелец группы'];
+    if (!self) {
+      if (!isGroupAdmin(g, me.id)) throw [403, 'Исключать участников могут только администраторы группы'];
+      if (uid === g.owner) throw [403, 'Нельзя исключить владельца группы'];
+      const targetMem = q.groupMember.get(g.id, uid);
+      if (targetMem?.role === 'admin' && me.id !== g.owner) {
+        throw [403, 'Исключить администратора может только владелец группы'];
+      }
+    }
     const u = q.userById.get(uid);
     if (!u || !isMember(g.id, uid)) throw [404, 'Участник не найден'];
     groupMsg(g.id, me, u.username, self ? 'leave' : 'kick');
@@ -706,6 +905,10 @@ const routes = {
   },
   'POST /api/groups/rename': async (me, b) => {
     const g = memberGroup(me, b.group);
+    const perms = parsePerms(g.perms);
+    if (!perms.change_info && !isGroupAdmin(g, me.id)) {
+      throw [403, 'Изменять название группы могут только администраторы'];
+    }
     const name = String(b.name || '').trim().slice(0, 100);
     if (name === g.name) return groupView(g);
     q.rename.run(name, g.id);
@@ -713,13 +916,152 @@ const routes = {
     pushGroup(g.id, { type: 'groups' });
     return groupView(q.group.get(g.id));
   },
+  // Настройки группы (название, описание, права)
+  'POST /api/groups/settings': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    const admin = isGroupAdmin(g, me.id);
+    const curPerms = parsePerms(g.perms);
+    if (!admin && (!curPerms.change_info || b.perms !== undefined)) {
+      throw [403, 'Настройки группы доступны только администраторам'];
+    }
+    const name = b.name !== undefined ? String(b.name || '').trim().slice(0, 100) : g.name;
+    const description = b.description !== undefined ? String(b.description || '').trim().slice(0, 500) : (g.description || '');
+    const perms = (admin && b.perms) ? JSON.stringify({ ...curPerms, ...b.perms }) : (g.perms || JSON.stringify(curPerms));
+    q.setGroupSettings.run(name, description, perms, g.id);
+    if (name !== g.name) groupMsg(g.id, me, name, 'rename');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
+  'POST /api/groups/delete': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (g.owner !== me.id) throw [403, 'Удалить группу может только её владелец'];
+    const ids = memberIds(g.id);
+    dropGroup(g.id);
+    for (const uid of ids) {
+      kickFromCall(g.id, uid);
+      push(uid, { type: 'groups' });
+    }
+    return { ok: true };
+  },
+  // Назначение / снятие прав администратора (только владелец)
+  'POST /api/groups/member/role': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (g.owner !== me.id) throw [403, 'Назначать роли может только владелец группы'];
+    const uid = Number(b.user);
+    if (!uid || uid === me.id) throw [400, 'Некорректный участник'];
+    if (!isMember(g.id, uid)) throw [404, 'Участник не найден в группе'];
+    const role = b.role === 'admin' ? 'admin' : 'member';
+    q.setMemberRole.run(role, g.id, uid);
+    const target = q.userById.get(uid);
+    groupMsg(g.id, me, `${target?.username || uid}:${role}`, 'role');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
+  // Тег участника и его цвет
+  'POST /api/groups/member/tag': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (!isGroupAdmin(g, me.id)) throw [403, 'Управлять тегами могут только администраторы группы'];
+    const uid = Number(b.user);
+    if (!uid || !isMember(g.id, uid)) throw [404, 'Участник не найден в группе'];
+    const tag = String(b.tag || '').trim().slice(0, 32);
+    let tagColor = String(b.color || '').trim();
+    if (tagColor && !/^#[0-9a-f]{6}$/i.test(tagColor)) tagColor = '';
+    q.setMemberTag.run(tag || null, tagColor || null, g.id, uid);
+    const target = q.userById.get(uid);
+    groupMsg(g.id, me, `${target?.username || uid}:${tag}`, 'tag');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
+  // Мут участника
+  'POST /api/groups/member/mute': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (!isGroupAdmin(g, me.id)) throw [403, 'Мутить участников могут только администраторы группы'];
+    const uid = Number(b.user);
+    if (!uid || uid === me.id) throw [400, 'Нельзя замутить себя'];
+    if (uid === g.owner) throw [403, 'Нельзя замутить владельца группы'];
+    const targetMem = q.groupMember.get(g.id, uid);
+    if (targetMem?.role === 'admin' && me.id !== g.owner) {
+      throw [403, 'Замутить администратора может только владелец группы'];
+    }
+    const durSec = Math.max(0, Number(b.duration) || 0); // секунды (0 — размут)
+    const until = durSec > 0 ? Date.now() + durSec * 1000 : 0;
+    q.setMemberMute.run(until, g.id, uid);
+    const target = q.userById.get(uid);
+    groupMsg(g.id, me, `${target?.username || uid}:${durSec}`, durSec > 0 ? 'mute' : 'unmute');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
+  // Блокировка (бан) участника
+  'POST /api/groups/member/ban': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (!isGroupAdmin(g, me.id)) throw [403, 'Блокировать участников могут только администраторы группы'];
+    const uid = Number(b.user);
+    if (!uid || uid === me.id) throw [400, 'Нельзя заблокировать себя'];
+    if (uid === g.owner) throw [403, 'Нельзя заблокировать владельца группы'];
+    const targetMem = q.groupMember.get(g.id, uid);
+    if (targetMem?.role === 'admin' && me.id !== g.owner) {
+      throw [403, 'Заблокировать администратора может только владелец группы'];
+    }
+    const reason = String(b.reason || '').trim().slice(0, 200);
+    q.addBan.run(g.id, uid, me.id, reason || null, Date.now());
+    if (isMember(g.id, uid)) {
+      q.delMember.run(g.id, uid);
+      kickFromCall(g.id, uid);
+      push(uid, { type: 'groups' });
+    }
+    const target = q.userById.get(uid);
+    groupMsg(g.id, me, `${target?.username || uid}:${reason}`, 'ban');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
+  // Список заблокированных в группе
+  'GET /api/groups/bans': async (me, _b, url) => {
+    const g = memberGroup(me, url.searchParams.get('group'));
+    if (!isGroupAdmin(g, me.id)) throw [403, 'Чёрный список доступен только администраторам'];
+    return q.groupBans.all(g.id);
+  },
+  // Разблокировка в группе
+  'POST /api/groups/unban': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (!isGroupAdmin(g, me.id)) throw [403, 'Разблокировать участников могут только администраторы группы'];
+    const uid = Number(b.user);
+    const target = q.userById.get(uid);
+    q.delBan.run(g.id, uid);
+    groupMsg(g.id, me, target?.username || String(uid), 'unban');
+    pushGroup(g.id, { type: 'groups' });
+    return { ok: true, bans: q.groupBans.all(g.id) };
+  },
+  // Передача владения группой
+  'POST /api/groups/transfer': async (me, b) => {
+    const g = memberGroup(me, b.group);
+    if (g.owner !== me.id) throw [403, 'Передать права создателя может только текущий владелец группы'];
+    const uid = Number(b.user);
+    if (!uid || uid === me.id) throw [400, 'Некорректный участник'];
+    if (!isMember(g.id, uid)) throw [404, 'Участник не найден в группе'];
+    q.setOwner.run(uid, g.id);
+    q.setMemberRole.run('admin', g.id, me.id); // Бывший владелец становится админом
+    const target = q.userById.get(uid);
+    groupMsg(g.id, me, target?.username || String(uid), 'transfer');
+    pushGroup(g.id, { type: 'groups' });
+    return groupView(q.group.get(g.id));
+  },
   'GET /api/group/messages': async (me, _b, url) => {
     const g = memberGroup(me, url.searchParams.get('group'));
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
+    if (url.searchParams.has('after')) {
+      const after = Number(url.searchParams.get('after')) || 0;
+      return q.groupHistoryAfter.all(g.id, after, Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 200))).map(msgOut);
+    }
     const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
-    return q.groupHistory.all(g.id, before).reverse().map(msgOut);
+    return q.groupHistory.all(g.id, before, limit).reverse().map(msgOut);
   },
   'POST /api/group/messages': async (me, b) => {
     const g = memberGroup(me, b.group);
+    if (isMuted(g.id, me.id)) throw [403, 'Вы замучены в этой группе'];
+    const perms = parsePerms(g.perms);
+    if (!perms.send_messages && !isGroupAdmin(g, me.id)) {
+      throw [403, 'Отправка сообщений отключена администратором группы'];
+    }
     const text = String(b.text || '').trim().slice(0, 4000);
     if (!text) throw [400, 'Пустое сообщение'];
     return groupMsg(g.id, me, text);
@@ -817,16 +1159,22 @@ const routes = {
 const bearer = (req) => (req.headers.authorization || '').replace('Bearer ', '');
 
 function fileTarget(me, gid, peer) {
-  if (gid && !isMember(gid, me.id)) throw [404, 'Группа не найдена'];
+  if (gid) {
+    const g = q.group.get(gid);
+    if (!g || !isMember(gid, me.id)) throw [404, 'Группа не найдена'];
+    if (isMuted(gid, me.id)) throw [403, 'Вы замучены в этой группе'];
+    const perms = parsePerms(g.perms);
+    if (!perms.send_media && !isGroupAdmin(g, me.id)) throw [403, 'Отправка файлов отключена администратором группы'];
+  }
   if (!gid && !isFriend(me.id, peer)) throw [403, 'Отправлять файлы можно только друзьям'];
 }
 // Сообщение с уже сохранённым на диске вложением meta — в личку или в группу
-function postFile(me, peer, gid, meta) {
+function postFile(me, peer, gid, meta, text = '', album = null) {
   q.addFile.run(meta.id, me.id, peer, meta.name, meta.size, meta.type, meta.w, meta.h, Date.now(), gid || null, meta.gif ?? null);
-  if (gid) return groupMsg(gid, me, '', null, meta);
+  if (gid) return groupMsg(gid, me, text, null, meta, album);
   const created = Date.now();
-  const { lastInsertRowid } = q.addMsg.run(me.id, peer, '', created, meta.id, null, null);
-  const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text: '', created, file: meta };
+  const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, meta.id, null, null, album);
+  const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: meta, album, pinned_at: null, pinned_by: null };
   push(peer, { type: 'message', msg });
   push(me.id, { type: 'message', msg });
   return msg;
@@ -849,6 +1197,9 @@ async function uploadFile(req, res, url, send) {
   const ct = String(req.headers['content-type'] || '').toLowerCase();
   const type = /^[\w.+-]+\/[\w.+-]+$/.test(ct) ? ct : 'application/octet-stream';
   const dim = (k) => { const v = Math.round(Number(url.searchParams.get(k))); return v > 0 && v < 1e5 ? v : null; };
+  const albumRaw = String(url.searchParams.get('album') || '').trim();
+  const album = /^[a-zA-Z0-9_-]{4,48}$/.test(albumRaw) ? albumRaw : null;
+  const text = String(url.searchParams.get('text') || '').trim().slice(0, 4000);
   const id = crypto.randomBytes(16).toString('hex');
   const file = path.join(FILES_DIR, id);
   let got = 0;
@@ -871,7 +1222,7 @@ async function uploadFile(req, res, url, send) {
   const meta = { id, name, size, type, w: dim('w'), h: dim('h'), gif: hash?.digest('hex') ?? null };
   // из группы могли выйти, пока файл грузился
   if (gid && !isMember(gid, me.id)) { fs.rmSync(file, { force: true }); return send(404, { error: 'Группа не найдена' }); }
-  send(200, postFile(me, peer, gid, meta));
+  send(200, postFile(me, peer, gid, meta, text, album));
 }
 
 // Небольшой файл целиком в память (картинки профиля, гифки, звуки); null — загрузка прервалась
@@ -957,6 +1308,56 @@ async function uploadSound(req, res, url, send) {
   send(200, q.soundsOf.all(me.id));
 }
 
+// Иконка группы (?group=id): загрузка картинки или удаление (?remove=1)
+async function uploadGroupIcon(req, res, url, send) {
+  const me = verify(bearer(req));
+  if (!me) return send(401, { error: 'Нужно войти' });
+  const gid = Number(url.searchParams.get('group'));
+  const g = q.group.get(gid);
+  if (!g || !isMember(gid, me.id)) return send(404, { error: 'Группа не найдена' });
+  if (!isGroupAdmin(g, me.id)) return send(403, { error: 'Изменять иконку группы могут только администраторы' });
+  if (url.searchParams.get('remove') === '1') {
+    if (g.icon) fs.rmSync(path.join(AVATARS_DIR, g.icon), { force: true });
+    q.setGroupIcon.run(null, gid);
+    pushGroup(gid, { type: 'groups' });
+    return send(200, groupView(q.group.get(gid)));
+  }
+  const ext = IMAGE_EXT[String(req.headers['content-type'] || '').toLowerCase()];
+  if (!ext) return send(415, { error: 'Нужна картинка PNG, JPEG, WebP или GIF' });
+  const bad = sizeError(req, MAX_IMAGE, 'Картинка');
+  if (bad) return send(bad[0], { error: bad[1] });
+  const data = await readBody(req, Number(req.headers['content-length']));
+  if (!data) return res.destroyed || send(400, { error: 'Загрузка прервалась' });
+  if (!MAGIC[ext].test(data.subarray(0, 12).toString('latin1'))) return send(415, { error: 'Файл не похож на картинку' });
+  if (g.icon) fs.rmSync(path.join(AVATARS_DIR, g.icon), { force: true });
+  const name = crypto.randomBytes(16).toString('hex') + '.' + ext;
+  fs.writeFileSync(path.join(AVATARS_DIR, name), data);
+  q.setGroupIcon.run(name, gid);
+  pushGroup(gid, { type: 'groups' });
+  send(200, groupView(q.group.get(gid)));
+}
+
+// Загрузка музыки для профиля пользователя (?title=): файл WAV, MP3 или OGG до 15 МБ
+async function uploadMusic(req, res, url, send) {
+  const me = verify(bearer(req));
+  if (!me) return send(401, { error: 'Нужно войти' });
+  const ext = SOUND_EXT[String(req.headers['content-type'] || '').toLowerCase()];
+  if (!ext) return send(415, { error: 'Нужен аудиофайл WAV, MP3 или OGG' });
+  const bad = sizeError(req, MAX_MUSIC, 'Аудиотрек');
+  if (bad) return send(bad[0], { error: bad[1] });
+  const data = await readBody(req, Number(req.headers['content-length']));
+  if (!data) return res.destroyed || send(400, { error: 'Загрузка прервалась' });
+  if (!SOUND_MAGIC[ext].test(data.subarray(0, 12).toString('latin1'))) return send(415, { error: 'Файл не похож на аудио' });
+  const old = q.userById.get(me.id)?.music;
+  if (old) fs.rmSync(path.join(SOUNDS_DIR, old), { force: true });
+  const name = crypto.randomBytes(16).toString('hex') + '.' + ext;
+  fs.writeFileSync(path.join(SOUNDS_DIR, name), data);
+  const title = String(url.searchParams.get('title') || '').trim().slice(0, 100);
+  q.setMusic.run(name, title || null, me.id);
+  pushProfile(me.id);
+  send(200, selfView(q.userById.get(me.id)));
+}
+
 // Аватарки, баннеры, избранные гифки и звуки видны всем, как в Discord: имена файлов не угадать,
 // а содержимое по одному имени никогда не меняется
 const PUBLIC_TYPES = { ...IMAGE_EXT, 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg' };
@@ -1030,6 +1431,8 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/dm/file' && req.method === 'POST') return uploadFile(req, res, url, send);
   if (url.pathname === '/api/me/image' && req.method === 'POST') return uploadImage(req, res, url, send);
+  if (url.pathname === '/api/groups/icon' && req.method === 'POST') return uploadGroupIcon(req, res, url, send);
+  if (url.pathname === '/api/me/music' && req.method === 'POST') return uploadMusic(req, res, url, send);
   if (url.pathname === '/api/gifs/upload' && req.method === 'POST') return uploadGif(req, res, url, send);
   if (url.pathname === '/api/sounds/upload' && req.method === 'POST') return uploadSound(req, res, url, send);
   const gicon = /^\/api\/games\/icon\/([ds]\d{1,20})$/.exec(url.pathname)?.[1];
@@ -1049,6 +1452,8 @@ const server = http.createServer(async (req, res) => {
   if (gif && req.method === 'GET') return sendImage(res, GIFS_DIR, gif, send);
   const sound = /^\/api\/sounds\/([0-9a-f]{32}\.(wav|mp3|ogg))$/.exec(url.pathname)?.[1];
   if (sound && req.method === 'GET') return sendImage(res, SOUNDS_DIR, sound, send);
+  const music = /^\/api\/music\/([0-9a-f]{32}\.(wav|mp3|ogg))$/.exec(url.pathname)?.[1];
+  if (music && req.method === 'GET') return sendImage(res, SOUNDS_DIR, music, send);
   const fileId = /^\/api\/files\/([0-9a-f]{32})$/.exec(url.pathname)?.[1];
   if (fileId && req.method === 'GET') return downloadFile(req, res, url, fileId, send);
   const handler = routes[`${req.method} ${url.pathname}`];
@@ -1513,3 +1918,10 @@ admin.on('error', (e) => console.error('Админка не запустилас
 server.listen(PORT, process.env.HOST || '0.0.0.0', () => console.log(`Startrack API on :${PORT}, LiveKit ${LK_URL}`));
 if (ADMIN_TOKEN.length >= 16) admin.listen(ADMIN_PORT, '127.0.0.1', () => console.log(`Админка на 127.0.0.1:${ADMIN_PORT}`));
 else console.log('ADMIN_TOKEN не задан или короче 16 символов — админка выключена');
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close(); } catch {}
+    process.exit(0);
+  });
+}
