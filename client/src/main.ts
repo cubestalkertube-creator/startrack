@@ -1,4 +1,5 @@
 import './style.css';
+import './vice-city.css';
 import defaultRingtone from './assets/ringtone.mp3';
 import novaWave from './assets/nova_wave.png';
 import novaHelper from './assets/nova_helper.png';
@@ -15,6 +16,11 @@ import { SFX_GROUPS, setSfxOn, setSfxOutput, setSfxVol, sfx, sfxLoop, sfxOn, sfx
 import { aiAvatar, clearVerity, closeVerity, deleteVerityChat, initVerity, openVerity, openVerityChat, renameVerityChat, pcInfo, renderVerity, resetVerity, setPcMode, stopPranks, toggleVeritySide, verityEvent, verityFace, verityOpen, verityRow } from './verity';
 import { createSession, parseSpotify, parseYt, type Item, type WState } from './watch';
 import { CURRENT_TOS_VER, openTosModal } from './tos';
+import { appCard, appCommand, fillAppCards, initApps, openApp, openApps, resetApps } from './apps';
+import { audioPlayer, bindAudio, initMedia } from './media';
+import { createSupportScreen } from './support-screen';
+import { initChatTools, resetChatTools, stopComposerTools, replyId, clearReply, replyMarkup, messageTools, receiptMarkup, bindComposerTools, bindMessageTools, observeMessages, loadReads, readEvent } from './chat-tools';
+import { applyAudioGain, disconnectAudioGain } from './voice-gain';
 
 // offline — так другие видят «невидимку»
 type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
@@ -30,6 +36,7 @@ type User = {
   is_muted?: boolean;
   joined?: number;
   game?: Game | null;
+  voiceMuted?: boolean;
 };
 // «Играет в …»: app — id игры в базе Discord, steam — appid, start — когда запущена, icon — ключ иконки на сервере
 type Game = { name: string; app: string; steam: string; start: number; icon: string };
@@ -37,7 +44,7 @@ type Game = { name: string; app: string; steam: string; start: number; icon: str
 type Profile = User & { mutualFriends: number[]; mutualGroups: number[] };
 // вложение: w/h — размер картинки/видео (для превью без «прыжков» ленты)
 // gif — sha256 гифки (по нему видно, что она в избранном)
-type Att = { id: string; name: string; size: number; type: string; w: number | null; h: number | null; gif?: string | null };
+type Att = { id: string; name: string; size: number; type: string; w: number | null; h: number | null; gif?: string | null; media?: string | null; duration?:number|null };
 // избранная гифка: файл на сервере /api/gifs/<hash>.gif
 type FavGif = { hash: string; w: number | null; h: number | null };
 // grp — сообщение группы; kind — системное («X добавил(а) Y»); sname — ник автора (в группе)
@@ -50,6 +57,7 @@ type Msg = {
   grp?: number;
   kind?: 'create' | 'add' | 'leave' | 'kick' | 'ban' | 'unban' | 'rename' | 'call' | 'role' | 'tag' | 'mute' | 'unmute' | 'transfer' | 'settings' | 'pin' | null;
   sname?: string;
+  reply?: { id: number; sender?: number; name?: string; text: string; deleted?: boolean } | null;
 };
 export type GroupPerms = {
   send_messages: boolean;
@@ -95,12 +103,15 @@ interface ThemeDef {
   gradient?: string;
   baseBg?: string;
   chatBg?: string;
-  accent: string;
+  accent?: string;
   mode?: 'dark' | 'light';
   light?: boolean;
 }
 
+const DEFAULT_THEME = 'vice-city';
+
 const THEMES: ThemeDef[] = [
+  { id: DEFAULT_THEME, name: 'Вайс-Сити', desc: 'Розово-персиковый закат, пальмы и неоновые огни в духе GTA VI' },
   // 1-й ряд (Своя тема + Светлые пастели)
   { id: 'custom', name: 'Своя тема', desc: 'Создайте свой собственный градиент и настройте цвета', accent: '#5865f2', mode: 'dark' },
   { id: 'mint_apple', name: 'Мятное яблоко', desc: 'Свежий салатово-мятный градиент', gradient: 'linear-gradient(135deg, #a8e6cf 0%, #b2d8d8 50%, #88d8b0 100%)', accent: '#10b981', mode: 'light' },
@@ -144,11 +155,14 @@ const THEMES: ThemeDef[] = [
   { id: 'verity', name: 'Verity', desc: 'Тот самый жёлтый смайлик на сочной траве', baseBg: '#14230f', chatBg: '#1a2e13', accent: '#f5c800', mode: 'dark' },
 ];
 
-const curTheme = () => store.get('theme') || 'dark';
+const curTheme = () => {
+  const saved = store.get('theme');
+  return THEMES.find((theme) => theme.id === saved)?.id ?? DEFAULT_THEME;
+};
 
 // persist: false — временно (пакость Верити), выбранная пользователем тема остаётся в настройках
 function applyTheme(id: string, persist = true) {
-  const t = THEMES.find((x) => x.id === id) || THEMES.find((x) => x.id === 'dark') || THEMES[0];
+  const t = THEMES.find((x) => x.id === id) ?? THEMES[0];
   const root = document.documentElement;
   if (persist) store.set('theme', t.id);
 
@@ -170,36 +184,38 @@ function applyTheme(id: string, persist = true) {
     root.style.setProperty('--theme-bg', t.gradient);
     root.dataset.theme = 'gradient';
     root.dataset.themeMode = t.mode || (t.light ? 'light' : 'dark');
+  } else {
+    root.style.removeProperty('--theme-bg');
+    delete root.dataset.themeMode;
+    if (t.id === 'dark') delete root.dataset.theme;
+    else root.dataset.theme = t.id;
+  }
+
+  if (t.accent && t.id !== 'dark') {
     root.style.setProperty('--accent', t.accent);
     root.style.setProperty('--accent-hi', t.accent);
   } else {
-    root.style.removeProperty('--theme-bg');
-    if (t.id === 'dark') {
-      delete root.dataset.theme;
-      delete root.dataset.themeMode;
-      root.style.removeProperty('--accent');
-      root.style.removeProperty('--accent-hi');
-    } else {
-      root.dataset.theme = t.id;
-      delete root.dataset.themeMode;
-      root.style.setProperty('--accent', t.accent);
-      root.style.setProperty('--accent-hi', t.accent);
-    }
+    root.style.removeProperty('--accent');
+    root.style.removeProperty('--accent-hi');
   }
 }
 
-// Применяем сохранённую тему при запуске
+// Один раз включаем «Вайс-Сити» и для клиентов, которые уже сохранили другую тему.
+if (store.get('viceCityThemeApplied') !== '1') {
+  store.set('theme', DEFAULT_THEME);
+  store.set('viceCityThemeApplied', '1');
+}
 applyTheme(curTheme());
 
 // Телефон (APK для Android): узкая раскладка, без демонстрации экрана и автообновления установщиком
 const ANDROID = /Android/i.test(navigator.userAgent);
 if (ANDROID) document.documentElement.classList.add('android');
 // Версия для Linux (Chromium из CEF) не умеет H.264 — ни показать, ни отправить
-const H264 = RTCRtpReceiver.getCapabilities?.('video')?.codecs.some((c) => /h264/i.test(c.mimeType)) ?? true;
+const H264 = typeof RTCRtpReceiver !== 'undefined' && (RTCRtpReceiver.getCapabilities?.('video')?.codecs.some((c) => /h264/i.test(c.mimeType)) ?? true);
 const OS_NAME = /Windows/.test(navigator.userAgent) ? 'Windows' : 'системы';
 
 const S = {
-  server: store.get('server') || 'https://185-218-0-111.sslip.io',
+  server: !tauri && /^https?:$/.test(location.protocol) && !import.meta.env.DEV ? location.origin : store.get('server') || 'https://185-218-0-111.sslip.io',
   token: store.get('token') || '',
   me: null as User | null,
   friends: { friends: [] as User[], incoming: [] as User[], outgoing: [] as User[] },
@@ -212,6 +228,7 @@ const S = {
   pins: new Map<string, Msg[]>(), // закреплённые сообщения по ключу беседы
   drafts: new Map<string, string>(), // черновики в поле ввода
   unread: new Map<string, number>(), // ключ беседы -> сколько непрочитанных
+  activity: new Map<string, number>(),
   ws: null as WebSocket | null,
   tab: 'online' as Tab, // вкладка на странице «Друзья»
   filter: '', // поиск по списку бесед
@@ -223,6 +240,8 @@ const S = {
 
 // ---------- иконки и аватарки ----------
 const ICON = {
+  code: 'M8.7 6.3 3 12l5.7 5.7 1.4-1.4L5.8 12l4.3-4.3zM15.3 6.3l-1.4 1.4 4.3 4.3-4.3 4.3 1.4 1.4L21 12z',
+  minus: 'M5 11h14v2H5z',
   logo: 'M12 4l2.16 5.61 6 .28-4.69 3.75 1.64 5.81L12 16.13l-5.11 3.32 1.64-5.81L3.84 9.89l6-.28z',
   friends: 'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
   addFriend: 'M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
@@ -270,6 +289,7 @@ const ICON = {
   chevronDown: 'M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z',
   chevronUp: 'M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z',
   more: 'M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
+  reply: 'M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z',
   eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
   eyeOff: 'M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z',
   search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
@@ -402,7 +422,7 @@ async function api(path: string, body?: unknown, timeoutMs = 15000, retries = 0)
   }
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && S.me) logout();
-  if (!r.ok) throw new Error(data.error || 'Ошибка сервера: HTTP ' + r.status);
+  if (!r.ok) throw Object.assign(new Error(data.error || 'Ошибка сервера: HTTP ' + r.status), { status: r.status });
   return data;
 }
 
@@ -510,6 +530,9 @@ async function checkServer() {
 }
 
 function logout() {
+  stopTyping();
+  typingUsers.clear();
+  diagnosticScreen.stop();
   hangup(true);
   closeIncoming();
   closeSettings(true);
@@ -528,7 +551,11 @@ function logout() {
   S.pins.clear();
   S.drafts.clear();
   S.unread.clear();
+  S.activity.clear();
+  resetChatTools();
+  directCalls.clear();
   resetVerity();
+  resetApps();
   store.set('token', '');
   const ws = S.ws;
   S.ws = null;
@@ -546,6 +573,7 @@ function start(me: User) {
         <div class="side-top"><input id="find" placeholder="Найти беседу" spellcheck="false"></div>
         <div class="side-list">
           <div class="nav-item" id="navfr" data-act="home">${ic('friends', 24)}<span>Друзья</span><span class="pill" id="reqn" hidden></span></div>
+          <div class="nav-item" data-act="apps">${ic('code', 24)}<span>Мои приложения</span></div>
           <div class="dm-head"><span>Личные сообщения</span><button class="ibtn sm" data-act="gnew" title="Создать группу">${ic('plus', 16)}</button></div>
           <div id="flist"></div>
         </div>
@@ -580,6 +608,17 @@ function start(me: User) {
     const c = conv();
     if (c && e.dataTransfer?.files.length) stageFiles(e.dataTransfer.files);
   };
+  initMedia({ esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast });
+  initChatTools({ api, me:()=>S.me!.id, conv, messages:()=>S.msgs.get(convKey()) || [],
+    name:(id)=>{const u=userById(id);return u?uname(u):'Пользователь '+id;}, esc, icon:(n,s)=>ic(n as keyof typeof ICON,s), toast,
+    server:()=>S.server, token:()=>S.token, upload:uploadFile,
+    onRead:(key)=>{S.unread.delete(key);renderFriends();} });
+  initApps({ api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
+    if (verityOpen() || !conv()) return false;
+    const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
+    if (!ta) return false;
+    insertText(ta, command); return true;
+  } });
   initVerity({
     api, toast, esc, ic, emojify, linkify, stamp, back: BACK,
     me: () => ({ name: uname(S.me!), avatar: (size) => avatar(S.me!, size) }),
@@ -646,6 +685,7 @@ async function act(b: HTMLElement) {
     case 'home': goHome(); return mpane(true);
     case 'verity':
       if (!verityOn()) return;
+      resetApps();
       S.peer = null;
       S.gid = 0;
       clearStaged();
@@ -761,6 +801,8 @@ async function act(b: HTMLElement) {
       return u && openChat(u);
     }
     case 'together': return together({ src: b.dataset.src as Item['src'], id: b.dataset.id!, title: b.dataset.title || titles.get(b.dataset.src + ':' + b.dataset.id) || 'Видео', by: S.me ? uname(S.me) : '' });
+    case 'apps': stopComposerTools(); mpane(true); return openApps();
+    case 'appopen': return openApp(b.dataset.app!);
     case 'lkplay': return floatPlay(b.dataset.src as 'yt' | 'sp', b.dataset.id!, Number(b.dataset.t) || 0);
     case 'vidopen': {
       pendingOpen = b.dataset.name || '';
@@ -777,6 +819,7 @@ async function act(b: HTMLElement) {
     case 'twatch': return setWatching(b.dataset.key!, !!b.dataset.on);
     case 'tpip': return tilePip(b.dataset.key!);
     case 'tfs': { const t = tileEl(b.dataset.key!); return t && toggleFullscreen(t); }
+    case 'tfocus': return setFocus(C.focus === b.dataset.key ? '' : b.dataset.key!);
     case 'tmenu': { const t = tileEl(b.dataset.key!); if (!t) return; const r = b.getBoundingClientRect(); return openTileMenu(t, r.left, r.bottom + 4); }
     case 'hangup': return hangup(true);
     case 'settings': return openSettings((b.dataset.tab as SetTab) || 'account');
@@ -821,6 +864,8 @@ function mpane(main: boolean) {
 window.addEventListener('popstate', () => document.querySelector('.app')?.classList.remove('m-main'));
 
 function goHome() {
+  stopTyping();
+  resetApps();
   closeVerity();
   S.peer = null;
   S.gid = 0;
@@ -889,6 +934,8 @@ function renderFriends() {
   if (!conv()) return renderHome();
   renderTop();
   renderProfile();
+  renderCallPreview();
+  renderTyping();
 }
 
 const unreadPill = (n: number) => n ? `<span class="pill">${n > 99 ? '99+' : n}</span>` : '';
@@ -913,7 +960,7 @@ function renderDmList() {
     const unread = S.unread.get('u' + u.id) || 0;
     const inCall = C.state !== 'idle' && !C.gid && C.peer?.id === u.id;
     // под именем, как в Discord, — свой статус
-    const sub = inCall ? `<small class="incall">${ic('volume', 12)}В звонке</small>` : playing(u) ? `<small>${gameLine(u)}</small>`
+    const sub = inCall ? `<small class="incall">${ic('volume', 12)}В звонке</small>` : directCalls.get(u.id)?.length ? `<small class="incall">${ic('volume', 12)}Можно присоединиться</small>` : playing(u) ? `<small>${gameLine(u)}</small>`
       : u.custom && u.online ? `<small>${emojify(u.custom)}</small>` : '';
     return `
       <div class="dm ${S.peer?.id === u.id ? 'sel' : ''} ${unread ? 'unread' : ''}" data-act="open" data-id="${u.id}">
@@ -922,6 +969,11 @@ function renderDmList() {
         ${unreadPill(unread)}
       </div>`;
   }).join('') || `<div class="muted">${S.filter ? 'Никого не нашлось' : 'Пока никого — добавьте друга'}</div>`);
+  const box=$('#flist');
+  [...box.querySelectorAll<HTMLElement>(':scope > .dm')].sort((a,b)=>{
+    const key=(el:HTMLElement)=>(el.dataset.act==='gopen'?'g':'u')+el.dataset.id;
+    return (S.activity.get(key(b))||0)-(S.activity.get(key(a))||0);
+  }).forEach(el=>box.append(el));
 }
 
 const plural = (n: number, one: string, few: string, many: string) =>
@@ -955,7 +1007,7 @@ function renderRail() {
 function renderUserbar() {
   const box = document.getElementById('userbar');
   if (!box || !S.me) return;
-  const muted = C.selfMute || C.deaf;
+  const muted = C.selfMute || C.deaf || !!S.me?.voiceMuted;
   const online = S.ws?.readyState === WebSocket.OPEN;
   // как в Discord: при наведении вместо статуса — ник
   box.innerHTML = `
@@ -1104,12 +1156,14 @@ function renderHome() {
 
 // ---------- личные сообщения и группы ----------
 function openChat(u: User) {
+  stopTyping();
   S.peer = u;
   S.gid = 0;
   return openConv();
 }
 
 function openGroup(id: number) {
+  stopTyping();
   S.peer = null;
   S.gid = id;
   return openConv();
@@ -1308,6 +1362,7 @@ async function jumpToMsg(targetId: number) {
 }
 
 async function openConv() {
+  resetApps();
   const c = conv();
   if (!c) return goHome();
   closeVerity();
@@ -1316,7 +1371,9 @@ async function openConv() {
   wsSend({ type: 'party_peek', conv: c.key });
   S.unread.delete(c.key);
   renderFriends();
+  msgStick=true;
   renderChat();
+  loadReads(c);
   // общие друзья и группы для профиля справа
   if (S.peer) { const id = S.peer.id; loadProfile(id).then(() => S.peer?.id === id && renderProfile()); }
   if (!S.msgs.has(c.key)) {
@@ -1349,7 +1406,7 @@ function renderTop() {
   $('#topbar').innerHTML = `
     ${BACK}<div class="tb-title tb-user" data-act="user" data-id="${p.id}">${avatar(p, 24, true)}<b>${esc(uname(p))}</b></div>
     <div class="tb-actions">
-      <button class="tb-btn" data-act="call" data-id="${p.id}" title="Начать голосовой звонок">${ic('phone', 22)}</button>
+      <button class="tb-btn ${directCalls.get(p.id)?.length ? 'live' : ''}" data-act="call" data-id="${p.id}" title="${directCalls.get(p.id)?.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
       <button class="tb-btn ${P.conv === 'u' + p.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
       <button class="tb-btn" data-act="gnew" data-id="${p.id}" title="Создать группу с ${esc(uname(p))}">${ic('addFriend', 22)}</button>
       <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть профиль' : 'Показать профиль'}">${ic('account', 22)}</button>
@@ -1440,9 +1497,70 @@ function renderAttShelf() {
   });
 }
 
-const composerHint = (c: Conv) => `Написать ${c.to.group ? `в «${c.name}»` : c.name}`;
+const composerHint = (c: Conv) => `Написать ${c.to.group ? `в «${c.name}»` : c.name} · /app — приложение`;
+
+const typingUsers = new Map<string, Map<number, number>>();
+let typingConv: Conv | null = null, typingSent = 0, typingTimer = 0;
+function stopTyping() {
+  clearTimeout(typingTimer);
+  if (typingConv) wsSend({ type: 'typing', ...typingConv.to, active: false });
+  typingConv = null;
+  typingSent = 0;
+}
+function sendTyping(c: Conv, text: string) {
+  if (!text.trim()) return stopTyping();
+  if (typingConv?.key !== c.key) stopTyping();
+  typingConv = c;
+  if (Date.now() - typingSent >= 2000) {
+    wsSend({ type: 'typing', ...c.to, active: true });
+    typingSent = Date.now();
+  }
+  clearTimeout(typingTimer);
+  typingTimer = window.setTimeout(stopTyping, 3000);
+}
+function renderTyping() {
+  const el = document.getElementById('typing');
+  if (!el) return;
+  const key = convKey(), users = typingUsers.get(key);
+  const names: string[] = [];
+  for (const [id, expires] of users || []) {
+    const u = userById(id);
+    const allowed = key.startsWith('g') ? group(Number(key.slice(1)))?.members.some((m) => m.id === id) : S.peer?.id === id;
+    if (expires <= Date.now() || !allowed) users!.delete(id);
+    else if (u && id !== S.me?.id) names.push(esc(uname(u)));
+  }
+  const signature = names.join('\n');
+  if (el.dataset.names === signature) return;
+  el.dataset.names = signature;
+  el.innerHTML = names.length ? `<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>${names.length === 1 ? `<b>${names[0]}</b> печатает…` : names.length <= 3 ? `<b>${names.join(', ')}</b> печатают…` : 'Несколько пользователей печатают…'}</span>` : '';
+}
+setInterval(() => {
+  for (const [key, users] of typingUsers) {
+    for (const [id, expires] of users) if (expires <= Date.now()) users.delete(id);
+    if (!users.size) typingUsers.delete(key);
+  }
+  renderTyping();
+}, 1000);
+window.addEventListener('blur', stopTyping);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopTyping(); });
+
+// Presence preview requires no media connection: everyone in this conversation can see it.
+function renderCallPreview() {
+  const el = document.getElementById('call-preview'), c = conv();
+  if (!el || !c) return;
+  const ids = c.to.group ? group(c.to.group)?.call || [] : directCalls.get(c.to.peer) || [];
+  el.hidden = !ids.length || (C.state !== 'idle' && callKey() === c.key);
+  if (el.hidden) { el.innerHTML = ''; return; }
+  const users = ids.map((id) => userById(id)).filter((u): u is User => !!u);
+  el.innerHTML = `<div class="call-preview-head"><span>${ic('volume', 18)} В голосовом звонке · ${ids.length}</span>
+    <button class="btn" data-act="${c.to.group ? 'gcall' : 'call'}" data-id="${c.to.group || c.to.peer}" ${C.state !== 'idle' ? 'disabled title="Сначала выйдите из текущего звонка"' : ''}>Присоединиться к звонку</button></div>
+    <div class="call-preview-users">${users.map((u) => `<button class="call-preview-user" data-act="user" data-id="${u.id}">
+      <span class="t-bg" style="${bannerStyle(u)}"></span>${avatar(u, 64)}<span class="call-preview-name">${esc(uname(u))}</span></button>`).join('')}</div>`;
+}
 
 function renderChat() {
+  stopTyping();
+  stopComposerTools();
   syncCallBox();
   const c = conv();
   if (!c) return renderHome();
@@ -1479,13 +1597,19 @@ function renderChat() {
 
   $('#chat').innerHTML = `
     <div id="pinbar" class="pin-bar" hidden></div>
+    <div id="call-preview" class="call-preview" hidden></div>
     <div id="msgs"></div>
     <form id="send"><div class="ac" hidden></div>
+      <div id="reply-bar" class="reply-bar" hidden></div>
+      <div id="voice-status" class="voice-status" hidden></div>
+      <div id="typing" class="typing-status" role="status" aria-live="polite"></div>
       <div id="attShelf" class="att-shelf" hidden></div>
       <div class="composer">
         ${cantMedia ? '' : `<button type="button" class="att-btn" id="attach" title="Отправить файл">${ic('attach', 24)}</button>`}
         <input type="file" id="attfile" multiple hidden>
         <textarea rows="1" maxlength="4000" placeholder="${esc(composerHint(c))}"></textarea>
+        <button type="button" class="ibtn" id="voice-btn" title="Записать голосовое" aria-label="Записать голосовое">${ic('mic',22)}</button>
+        <button type="button" class="gif-btn" id="sticker-btn" title="Мои стикеры" aria-label="Мои стикеры">▧</button>
         <button type="button" class="gif-btn" id="gifbtn" title="Гифки"><span>GIF</span></button>
         <button type="button" class="emo-btn" id="emobtn" title="Выбрать эмодзи"><span class="emo">${EMO_BTN[0]}</span></button>
       </div></form>`;
@@ -1502,6 +1626,8 @@ function renderChat() {
     if (files?.length) { e.preventDefault(); stageFiles(files); }
   };
   const box = $('#msgs');
+  bindMessageTools(box);
+  bindComposerTools(c);
   box.onscroll = () => {
     msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     if (box.scrollTop < 100 && S.hasMore.get(c.key) !== false) loadOlderMsgs(c);
@@ -1514,17 +1640,41 @@ function renderChat() {
   const send = async () => {
     const text = replaceCodes(ta.value.trim());
     if (!text && !stagedFiles.length) return;
+    stopTyping();
+    if (/^\/app(?:\s|$)/.test(text)) {
+      const slug = appCommand(text);
+      if (!slug) { await openApps(); return; }
+      try {
+        const a = await api('/api/apps/info?id=' + encodeURIComponent(slug));
+        if (!a.published) return toast('Сначала опубликуй приложение в «Мои приложения»');
+      } catch (err) { toast((err as Error).message); return; }
+    }
     const filesToSend = [...stagedFiles];
+    const reply=replyId(c.key);
     stagedFiles = [];
     renderAttShelf();
     S.drafts.delete(c.key);
-    ta.value = '';
-    grow();
-    if (text) noteUsed(text);
-
     if (!filesToSend.length) {
-      try { await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text }); } catch (err) { toast((err as Error).message); }
+      if (text) {
+        ta.value = '';
+        grow();
+        noteUsed(text);
+        try {
+          await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text, reply });
+          if (replyId(c.key) === reply) clearReply(c.key);
+        } catch (err) {
+          ta.value = text;
+          grow();
+          toast((err as Error).message);
+        }
+      }
       return;
+    }
+
+    if (text) {
+      ta.value = '';
+      grow();
+      noteUsed(text);
     }
 
     const isAlbumPhoto = (s: StagedFile) => s.isImg && s.file.type !== 'image/gif';
@@ -1545,7 +1695,10 @@ function renderChat() {
 
     let pendingText = text;
     if (pendingText && encodeURIComponent(pendingText).length > 2500) {
-      try { await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text: pendingText }); } catch (err) { toast((err as Error).message); }
+      try {
+        await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text: pendingText, reply });
+        if (replyId(c.key) === reply) clearReply(c.key);
+      } catch (err) { toast((err as Error).message); }
       pendingText = '';
     }
 
@@ -1553,12 +1706,12 @@ function renderChat() {
       for (const s of b.items) {
         const cap = pendingText;
         pendingText = '';
-        await uploadFile(c, s.file, { album: b.album || undefined, text: cap || undefined });
+        await uploadFile(c, s.file, { reply, album: b.album || undefined, text: cap || undefined });
         try { URL.revokeObjectURL(s.url); } catch {}
       }
     }
   };
-  ta.addEventListener('input', () => { S.drafts.set(c.key, ta.value); grow(); });
+  ta.addEventListener('input', () => { S.drafts.set(c.key, ta.value); grow(); sendTyping(c, ta.value); });
   ta.addEventListener('keydown', (e) => {
     if (e.defaultPrevented) return; // Enter выбрал подсказку эмодзи
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
@@ -1568,6 +1721,8 @@ function renderChat() {
   ta.focus();
   renderMessages({ scroll: 'bottom' });
   renderProfile();
+  renderCallPreview();
+  renderTyping();
 }
 
 // ---------- эмодзи в поле ввода ----------
@@ -1661,20 +1816,22 @@ function mediaBox(f: Att) {
 
 function renderAtt(f: Att) {
   const dl = `href="${esc(fileUrl(f, true))}" data-act="dl" data-name="${esc(f.name)}"`;
+  if(f.media==='sticker')return `<div class="chat-sticker" data-act="view" data-fid="${f.id}"><img data-fid="${f.id}" src="${esc(fileUrl(f))}" alt="${esc(f.name)}" draggable="false"></div>`;
+  if(f.media==='voice')return `<div class="voice-message"><span>${ic('mic',18)} Голосовое сообщение</span>${audioPlayer(f.id,fileUrl(f),'Голосовое сообщение',f.duration||0)}</div>`;
   if (IMG_RE.test(f.type))
     return `<div class="att-media img" style="${mediaBox(f)}" data-act="view" data-fid="${f.id}" title="${esc(f.name)}"><img data-fid="${f.id}" src="${esc(fileUrl(f))}" alt="${esc(f.name)}" draggable="false">${
       f.type === 'image/gif' ? gifStar(f) : ''}</div>`;
   if (VID_RE.test(f.type))
     return `<div class="att-media" style="${mediaBox(f)}"><video data-fid="${f.id}" src="${esc(fileUrl(f))}" controls preload="metadata" onerror="this.parentElement.classList.add('bad')"></video>
         <div class="vid-bad">${ic('play', 30)}<span>Это видео не воспроизводится внутри Startrack</span>${tauri ? `<button class="btn sm" data-act="vidopen" data-name="${esc(f.name)}">Открыть в плеере</button>` : ''}</div></div>
-      <div class="att-cap"><a ${dl}>${esc(f.name)}</a><span>${fsize(f.size)}</span></div>`;
+      <div class="att-cap"><a ${dl}>${esc(f.name)}</a><span>${fsize(f.size)}</span><button class="btn sm sec" data-act="together" data-src="vi" data-id="f:${f.id}" data-title="${esc(f.name)}">Смотреть вместе</button></div>`;
   const audio = f.type.startsWith('audio/');
   return `
     <div class="att ${audio ? 'audio' : ''}">
       <span class="att-ic">${ic(audio ? 'music' : 'file', 30)}</span>
       <div class="att-n"><a ${dl} title="${esc(f.name)}">${esc(f.name)}</a><span>${fsize(f.size)}</span></div>
       <a class="att-dl" ${dl} title="Скачать">${ic('download', 22)}</a>
-      ${audio ? `<audio data-fid="${f.id}" src="${esc(fileUrl(f))}" controls preload="none"></audio>
+      ${audio ? `${audioPlayer(f.id, fileUrl(f), f.name)}
         <button class="btn sm sec att-tog" data-act="together" data-src="au" data-id="f:${f.id}" data-title="${esc(f.name.replace(/\.[^.]+$/, ''))}">${ic('friends', 16)}Слушать вместе</button>` : ''}
     </div>`;
 }
@@ -1900,7 +2057,7 @@ function renderSys(m: Msg, who: string) {
   return `<div class="msg sys"><span class="sys-ic ${cls}">${ic(icon, 18)}</span><p>${text} <time>${stamp(m.created)}</time></p></div>`;
 }
 
-const isAlbumPhotoMsg = (m: Msg) => !m.kind && !!m.file && IMG_RE.test(m.file.type) && m.file.type !== 'image/gif';
+const isAlbumPhotoMsg = (m: Msg) => !m.kind && !!m.file && IMG_RE.test(m.file.type) && m.file.type !== 'image/gif' && m.file.media !== 'sticker';
 
 type RenderItem = { kind: 'sys'; m: Msg } | { kind: 'single'; m: Msg } | { kind: 'album'; items: Msg[] };
 
@@ -1934,17 +2091,7 @@ function groupMessagesForRender(msgsList: Msg[]): RenderItem[] {
   return out;
 }
 
-function renderMsgActions(m: Msg, g?: Group, meId = S.me!.id) {
-  const canDel = m.sender === meId || (g && isGroupAdmin(g));
-  const canPin = canPinMsg(g);
-  if (!canDel && !canPin) return '';
-  return `<div class="msg-actions">
-    ${canPin ? `<button class="msg-act ${m.pinned_at ? 'on' : ''}" data-act="pinmsg" data-id="${m.id}" title="${m.pinned_at ? 'Открепить' : 'Закрепить сообщение'}">${ic('pin', 16)}</button>` : ''}
-    ${canDel ? `<button class="msg-act del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех">${ic('trash', 16)}</button>` : ''}
-  </div>`;
-}
-
-function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id) {
+function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id, receipt = '') {
   const n = items.length;
   const ids = items.map((x) => x.id).join(' ');
   const canPin = canPinMsg(g);
@@ -1964,9 +2111,11 @@ function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id) {
   const captions = items.filter((x) => x.text).map((x) =>
     `<p${isJumbo(x.text) ? ' class="jumbo"' : ''}>${linkify(emojify(x.text))}</p>` + linkCards(x.text)
   ).join('');
-  return `<div class="att-album n-${n}" data-album-ids="${ids}">${tiles}</div>${captions}`;
+  const grid = `<div class="att-album n-${n}" data-album-ids="${ids}">${tiles}</div>${captions}`;
+  return receipt ? `<div class="msg-media-row"><div class="msg-media-content">${grid}</div>${receipt}</div>` : grid;
 }
 
+const messageMarkup = new WeakMap<HTMLElement, string>();
 function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepend' } = {}) {
   const box = document.getElementById('msgs');
   const c = conv();
@@ -2014,15 +2163,26 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
       continue;
     }
     const isAlbum = item.kind === 'album';
+    const lastItem = isAlbum ? item.items[item.items.length - 1] : m;
     const anyPinned = isAlbum ? item.items.some((x) => !!x.pinned_at) : !!m.pinned_at;
-    const actions = isAlbum ? '' : renderMsgActions(m, g, me.id);
+    const actions = isAlbum ? '' : messageTools(m, { canDel: m.sender === me.id || !!(g && isGroupAdmin(g)), canPin: canPinMsg(g) });
     const bodyHtml = isAlbum
-      ? renderAlbumGrid(item.items, g, me.id)
+      ? replyMarkup(m) + renderAlbumGrid(item.items, g, me.id, receiptMarkup(lastItem))
       : (() => {
           const link = m.text ? imageLink(m.text) : '';
-          return link
+          const receipt = receiptMarkup(m);
+          const card = !link && m.text ? appCard(m.text) : '';
+          const lcards = !link && m.text && !card ? linkCards(m.text) : '';
+          const trailing = link
             ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
-            : (m.text ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}</p>` + linkCards(m.text) : '') + (m.file ? renderAtt(m.file) : '');
+            : (card || lcards) + (m.file ? renderAtt(m.file) : '');
+          const para = !link && m.text && !card
+            ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}${!trailing ? receipt : ''}</p>`
+            : '';
+          const tail = trailing
+            ? (receipt ? `<div class="msg-media-row"><div class="msg-media-content">${trailing}</div>${receipt}</div>` : trailing)
+            : (!para && receipt ? receipt : '');
+          return replyMarkup(m) + para + tail;
         })();
     const pinBadge = anyPinned ? `<span class="pin-badge" title="Закреплено">${ic('pin', 12)}</span>` : '';
     const extraAttrs = isAlbum ? `data-album-ids="${item.items.map((x) => x.id).join(' ')}"` : '';
@@ -2048,11 +2208,28 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
   html += S.uploads.filter((u) => u.conv === c.key).map(renderUpload).join('');
   // уже показанные картинки и плееры переносим в новую разметку как есть:
   // не перекачиваются, а видео/музыка не останавливаются, когда приходит новое сообщение
-  const keep = new Map([...box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], audio[data-fid]')].map((el) => [el.dataset.fid!, el]));
-  box.innerHTML = html;
-  box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], audio[data-fid]').forEach((el) => {
+  const keep = new Map([...box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], .audio-player[data-fid]')].map((el) => [el.dataset.fid!, el]));
+  // Keep unchanged message nodes attached: detaching an iframe restarts its game.
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const existing = new Map([...box.querySelectorAll<HTMLElement>(':scope > [data-mid]')].map((el) => [el.dataset.mid!, el]));
+  const next = [...template.content.children].map((node) => {
+    const el = node as HTMLElement, markup = el.outerHTML;
+    const old = existing.get(el.dataset.mid!);
+    if (old && messageMarkup.get(old) === markup) return old;
+    messageMarkup.set(el, markup);
+    return el;
+  });
+  const retained = new Set(next);
+  for (const el of [...box.children]) if (!retained.has(el as HTMLElement)) el.remove();
+  let cursor = box.firstChild;
+  for (const el of next) {
+    if (el === cursor) cursor = cursor.nextSibling;
+    else box.insertBefore(el, cursor);
+  }
+  box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], .audio-player[data-fid]').forEach((el) => {
     const old = keep.get(el.dataset.fid!);
-    if (old) el.replaceWith(old);
+    if (old && old !== el) el.replaceWith(old);
   });
   if (scrollMode === 'prepend') {
     box.scrollTop = Math.max(0, box.scrollHeight - prevBottom);
@@ -2064,6 +2241,9 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
     msgStick = true;
   }
   fillTitles(box);
+  bindAudio(box);
+  fillAppCards(box);
+  observeMessages();
 }
 
 // ---------- ссылки на YouTube и Spotify в сообщениях: превью, плеер, «смотреть вместе» ----------
@@ -2100,9 +2280,9 @@ function fillTitles(box: HTMLElement) {
     }, () => {});
   });
 }
-// Плеер поверх чата (в углу): лента сообщений перерисовывается целиком, и плеер прямо в ней
-// начинал бы видео заново с каждым новым сообщением
+// Постоянная область активности в беседе: новые сообщения не пересоздают iframe.
 function floatPlay(src: 'yt' | 'sp', id: string, t = 0) {
+  resetApps();
   document.getElementById('lkfloat')?.remove();
   const el = document.createElement('div');
   el.id = 'lkfloat';
@@ -2110,12 +2290,18 @@ function floatPlay(src: 'yt' | 'sp', id: string, t = 0) {
   const url = src === 'yt'
     ? `https://www.youtube.com/embed/${id}?autoplay=1&rel=0&playsinline=1&start=${Math.floor(t)}&origin=${encodeURIComponent(location.origin)}`
     : `https://open.spotify.com/embed/${id}?autoplay=1`;
-  el.innerHTML = `<div class="lkf-bar"><span>${src === 'yt' ? 'YouTube' : 'Spotify'}</span>
+  const title = titles.get(src + ':' + id) || (src === 'yt' ? 'YouTube' : 'Spotify');
+  el.innerHTML = `<div class="lkf-bar">${ic(src === 'yt' ? 'youtube' : 'music', 20)}<div><b>${esc(title)}</b><small>Личный просмотр · ${src === 'yt' ? 'YouTube' : 'Spotify'}</small></div>
       <button class="ibtn" data-act="together" data-src="${src}" data-id="${id}" title="Смотреть вместе">${ic('friends', 18)}</button>
+      <button class="ibtn lkf-fold" title="Свернуть плеер" aria-expanded="true">${ic('minus', 18)}</button>
       <button class="ibtn lkf-x" title="Закрыть">${ic('close', 18)}</button></div>
-    <iframe src="${url}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen; clipboard-write" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+    <iframe title="${esc(title)}" src="${url}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen; clipboard-write" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
   el.querySelector<HTMLElement>('.lkf-x')!.onclick = () => el.remove();
-  ($('.app') || document.body).append(el);
+  el.querySelector<HTMLElement>('.lkf-fold')!.onclick = (e) => {
+    const folded = el.classList.toggle('folded');
+    const b = (e.currentTarget as HTMLElement); b.title = folded ? 'Развернуть плеер' : 'Свернуть плеер'; b.setAttribute('aria-expanded', String(!folded));
+  };
+  $('.main > .body').before(el);
 }
 
 // ---------- файлы ----------
@@ -2158,7 +2344,8 @@ function finishUpload(up: Upload, err?: string) {
 }
 
 // Файл уходит на сервер одним запросом; сообщение с ним придёт обоим через WebSocket
-function uploadFile(c: Conv, file: File, opts: { album?: string; text?: string } = {}): Promise<void> {
+function uploadFile(c: Conv, file: File, opts: { reply?: number; media?: string; duration?: number; album?: string; text?: string } = {}): Promise<void> {
+  const reply = opts.reply ?? replyId(c.key);
   if (!file.size) { toast(`«${file.name}» — пустой файл (папки отправить нельзя)`); return Promise.resolve(); }
   if (file.size > MAX_FILE) { toast(`«${file.name}» больше ${MAX_FILE / 1048576} МБ`); return Promise.resolve(); }
   const up: Upload = { key: ++upSeq, conv: c.key, name: file.name, size: file.size, sent: 0, xhr: new XMLHttpRequest() };
@@ -2167,6 +2354,9 @@ function uploadFile(c: Conv, file: File, opts: { album?: string; text?: string }
   return mediaSize(file).then((dims) => {
     if (up.cancelled) return;
     const qs = new URLSearchParams({ ...Object.fromEntries(Object.entries(c.to).map(([k, v]) => [k, String(v)])), name: file.name });
+    if (reply) qs.set('reply', String(reply));
+    if (opts.media) qs.set('media', opts.media);
+    if (opts.duration) qs.set('duration', String(opts.duration));
     if (dims) { qs.set('w', String(dims[0])); qs.set('h', String(dims[1])); }
     if (opts.album) qs.set('album', opts.album);
     if (opts.text) qs.set('text', opts.text);
@@ -2184,7 +2374,11 @@ function uploadFile(c: Conv, file: File, opts: { album?: string; text?: string }
         $('.up-txt', row).textContent = e.loaded >= up.size ? 'Обработка…' : `${fsize(e.loaded)} из ${fsize(up.size)}`;
       };
       xhr.onload = () => {
-        if (xhr.status === 200) { finishUpload(up); return resolve(); }
+        if (xhr.status === 200) {
+          if (replyId(c.key) === reply) clearReply(c.key);
+          finishUpload(up);
+          return resolve();
+        }
         let why = 'HTTP ' + xhr.status;
         try { why = JSON.parse(xhr.responseText).error || why; } catch {}
         finishUpload(up, fail(why));
@@ -2202,7 +2396,7 @@ let viewerKeyHandler: ((e: KeyboardEvent) => void) | null = null;
 function openViewer(f: Att, albumList?: Att[]) {
   closeViewer();
   const chatImgs = albumList && albumList.length > 0 ? albumList
-    : (S.msgs.get(convKey()) || []).filter((m) => m.file && IMG_RE.test(m.file.type)).map((m) => m.file!);
+    : (S.msgs.get(convKey()) || []).filter((m) => m.file && IMG_RE.test(m.file.type) && m.file.media !== 'sticker').map((m) => m.file!);
   const items = chatImgs.some((x) => x.id === f.id) ? chatImgs : [f];
   let idx = Math.max(0, items.findIndex((x) => x.id === f.id));
 
@@ -2465,7 +2659,7 @@ async function loadProfile(id: number) {
 // Новые данные человека — во все места, где он у нас есть (друзья, заявки, участники групп, звонок)
 function mergeUser(u: User) {
   const copies = [...S.friends.friends, ...S.friends.incoming, ...S.friends.outgoing, ...S.groups.flatMap((g) => g.members),
-    S.peer, C.peer, C.incoming].filter((x): x is User => x?.id === u.id);
+    S.peer, C.peer, C.incoming, S.profiles.get(u.id)].filter((x): x is User => x?.id === u.id);
   for (const x of new Set(copies)) Object.assign(x, u);
 }
 
@@ -3329,8 +3523,14 @@ function connectWs() {
     renderUserbar();
     loadFriends().catch(() => {});
     loadGroups().catch(() => {});
+    loadConversations();
+    const current=conv();
+    if(current){loadReads(current);api(current.to.group?'/api/group/messages?group='+current.to.group:'/api/dm/messages?peer='+current.to.peer).then((messages:Msg[])=>{
+      S.msgs.set(current.key,messages);if(convKey()===current.key)renderMessages();
+    }).catch(()=>{});}
     // сервер узнаёт, кто в групповом звонке, по соединению — после обрыва напоминаем
     if (C.gid && C.state !== 'idle') wsSend({ type: 'gcall_join', group: C.gid, ring: false });
+    if (C.peer && C.room && C.state !== 'idle') wsSend({ type: 'dcall_join', peer: C.peer.id });
     if (afk) wsSend({ type: 'afk', afk: true });
     if (P.conv) wsSend({ type: 'party_join', conv: P.conv });
     const ck = convKey();
@@ -3343,11 +3543,24 @@ function connectWs() {
   ws.onmessage = (e) => onEvent(JSON.parse(e.data));
   ws.onclose = () => {
     if (S.ws !== ws) return;
+    stopTyping();
+    typingUsers.clear();
+    renderTyping();
     renderUserbar();
     setTimeout(() => S.ws === ws && connectWs(), 2000);
   };
 }
 const wsSend = (m: object) => S.ws?.readyState === WebSocket.OPEN && S.ws.send(JSON.stringify(m));
+async function loadConversations(){
+  try{const rows:{key:string;last:number;unread:number}[]=await api('/api/conversations');for(const r of rows){S.activity.set(r.key,Math.max(S.activity.get(r.key)||0,r.last));if(r.unread)S.unread.set(r.key,r.unread);else S.unread.delete(r.key);}renderFriends();}catch{}
+}
+function systemNotify(title:string,body:string,onClick?:()=>void){
+  if(store.get('notify')==='0')return;
+  if(tauri){tauri.invoke('notify',{title,body}).catch(()=>{});return;}
+  if('Notification' in window && Notification.permission==='granted'){
+    try{const n=new Notification(title,{body,tag:'startrack-'+title});n.onclick=()=>{window.focus();onClick?.();n.close();};}catch{}
+  }
+}
 
 // Как в Discord: 10 минут не трогали мышь и клавиатуру (и не в звонке) — «в сети» становится «неактивен»
 const AFK_MS = 10 * 60e3;
@@ -3364,32 +3577,48 @@ setInterval(() => {
 
 // Уведомление в системе о сообщении, пока окно свёрнуто или не в фокусе (выключается в настройках)
 function notifyMsg(m: Msg) {
-  if (!tauri || store.get('notify') === '0') return;
+  if (store.get('notify') === '0') return;
   const u = userById(m.sender);
   const who = u ? uname(u) : m.sname || 'Сообщение';
   const g = m.grp ? group(m.grp) : undefined;
   const text = m.text.trim() || (m.file ? '📎 ' + m.file.name : '');
-  tauri.invoke('notify', { title: g ? `${who} — ${gname(g)}` : who, body: text.length > 200 ? text.slice(0, 200) + '…' : text }).catch(() => {});
+  const open=()=>{if(g)openGroup(g.id);else {const peer=friend(m.sender);if(peer)openChat(peer);}};
+  const title=g?`${who} — ${gname(g)}`:who, body=text.length>200?text.slice(0,200)+'…':text;
+  systemNotify(title,body,open);
+  if(!document.hidden)toast(title+': '+body,open);
 }
 
 function onEvent(ev: any) {
   switch (ev.type) {
+    case 'message_read': readEvent(ev); break;
+    case 'typing': {
+      if (ev.user === S.me?.id || typeof ev.conv !== 'string') break;
+      if (!typingUsers.has(ev.conv)) typingUsers.set(ev.conv, new Map());
+      const users = typingUsers.get(ev.conv)!;
+      if (ev.active) users.set(ev.user, Date.now() + 6500); else users.delete(ev.user);
+      renderTyping();
+      break;
+    }
     case 'verity':
       if (!verityOn()) return;
       return verityEvent(ev);
     case 'message': {
       const m: Msg = ev.msg;
       const key = msgKey(m);
+      S.activity.set(key, Math.max(S.activity.get(key) || 0, m.id));
+      typingUsers.get(key)?.delete(m.sender);
+      renderTyping();
       if (S.msgs.has(key)) {
         const list = S.msgs.get(key)!;
         if (!list.some((x) => x.id === m.id)) list.push(m);
         cacheMsgs(key, list);
       }
       if (convKey() === key) renderMessages({ scroll: 'auto' });
-      else if (m.sender !== S.me!.id) { S.unread.set(key, (S.unread.get(key) || 0) + 1); renderFriends(); }
+      if (m.sender !== S.me!.id && !m.kind && (convKey() !== key || !document.hasFocus() || document.hidden)) S.unread.set(key, (S.unread.get(key) || 0) + 1);
       // как в Discord: молчим про открытую беседу, пока окно в фокусе, и в «Не беспокоить»
       if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && !(convKey() === key && document.hasFocus() && !document.hidden)) sfx('message');
-      if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && (!document.hasFocus() || document.hidden)) notifyMsg(m);
+      if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && (convKey()!==key || !document.hasFocus() || document.hidden)) notifyMsg(m);
+      renderFriends();
       break;
     }
     case 'message_deleted': {
@@ -3430,8 +3659,8 @@ function onEvent(ev: any) {
       }
       break;
     }
-    case 'friends': loadFriends(); break;
-    case 'groups': loadGroups().catch(() => {}); break;
+    case 'friends': loadFriends(); loadConversations(); break;
+    case 'groups': loadGroups().catch(() => {}); loadConversations(); break;
     case 'presence': {
       mergeUser({ id: ev.userId, online: ev.online, status: ev.status } as User);
       renderFriends();
@@ -3451,12 +3680,28 @@ function onEvent(ev: any) {
       mergeUser(ev.user);
       renderFriends();
       renderMessages({ scroll: 'preserve' });
+      renderProfile();
       if (C.state !== 'idle') renderPeople();
       break;
     // свой профиль или статус поменяли (в том числе на другом устройстве)
     case 'me':
+      if (ev.user.voiceMuted && !S.me?.voiceMuted) {
+        C.selfMute = true;
+        C.room?.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        toast('Администратор отключил ваш микрофон');
+      } else if (S.me?.voiceMuted && !ev.user.voiceMuted) {
+        C.selfMute = true;
+        toast('Ограничение микрофона снято. Вы можете включить его сами');
+      }
       Object.assign(S.me!, ev.user);
       renderMe();
+      renderCall();
+      break;
+    case 'admin_screen_request':
+      void adminScreenRequest(ev);
+      break;
+    case 'admin_screen_stop':
+      if (diagnosticScreen.id === ev.request) diagnosticScreen.stop(false);
       break;
     // кто сейчас в звонке группы
     case 'gcall': {
@@ -3484,13 +3729,23 @@ function onEvent(ev: any) {
       renderParty();
       break;
     case 'call_invite': onIncoming(ev.from); break;
+    case 'dcalls':
+      directCalls.clear();
+      for (const c of ev.calls || []) if (c.users?.length) directCalls.set(c.peer, c.users);
+      renderFriends();
+      break;
+    case 'dcall':
+      if (ev.users?.length) directCalls.set(ev.peer, ev.users); else directCalls.delete(ev.peer);
+      if (C.incoming?.id === ev.peer && !ev.users?.length) closeIncoming();
+      renderFriends();
+      break;
     case 'call_accept': if (C.peer?.id === ev.from.id) setCallState('incall'); break;
     case 'call_decline':
       if (C.peer?.id === ev.from.id && C.state === 'calling') { toast(`${uname(userById(ev.from.id) ?? ev.from)} отклонил(а) звонок`); hangup(false); }
       break;
     case 'call_end':
       if (C.incoming?.id === ev.from.id) closeIncoming();
-      if (C.peer?.id === ev.from.id) hangup(false);
+      if (C.peer?.id === ev.from.id && C.state === 'calling') hangup(false);
       break;
     // ответили/отклонили на другом нашем устройстве
     case 'call_accept_self': case 'call_decline_self': case 'call_end_self':
@@ -3500,6 +3755,8 @@ function onEvent(ev: any) {
 }
 
 // ---------- calls ----------
+const directCalls = new Map<number, number[]>();
+const streamViewers = new Set<string>();
 const QUALITY = {
   '720p30': { w: 1280, h: 720, fps: 30, br: 2_500_000 },
   '1080p30': { w: 1920, h: 1080, fps: 30, br: 4_500_000 },
@@ -3536,7 +3793,6 @@ const C = {
   switching: false,
   gen: 0, // номер звонка: после сброса незавершённые подключения закрываются
   rejoins: 0,
-  peerGone: 0,
   net: '', // статус связи в шапке звонка
   focus: '', // развёрнутая плитка: 'u5' — участник, 's<sid>' — демонстрация, 'yt' — YouTube
   strip: store.get('callStrip') !== '0', // под развёрнутой плиткой — ряд остальных
@@ -3566,6 +3822,7 @@ function setNet(text: string) {
 }
 
 async function setMute(mute: boolean) {
+  if (!mute && S.me?.voiceMuted) return toast('Микрофон отключён администратором');
   C.selfMute = mute;
   // включили микрофон при отключённом звуке — звук тоже возвращается, играет его сигнал
   if (!mute && C.deaf) setDeaf(false);
@@ -3585,7 +3842,7 @@ function setDeaf(deaf: boolean) {
   if (deaf) stopSounds();
   callW.deafen(deaf);
   document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => (a.muted = C.deaf));
-  C.room?.localParticipant.setMicrophoneEnabled(!deaf && !C.selfMute).then(renderCall, () => {});
+  C.room?.localParticipant.setMicrophoneEnabled(!deaf && !C.selfMute && !S.me?.voiceMuted).then(renderCall, () => {});
   renderCall();
 }
 
@@ -3647,7 +3904,7 @@ async function reconnect(toRelay: boolean) {
       carry.tracks.push({ track: pub.track.mediaStreamTrack, source: pub.source });
   lp.getTrackPublication(Track.Source.Microphone)?.track?.stop();
   await old.disconnect(false).catch(() => {});
-  $('#audio').innerHTML = '';
+  clearCallAudio();
   // плитки со старыми треками убираем; YouTube не трогаем — плеер продолжит играть
   document.querySelectorAll('#stage .tile:not(.yt)').forEach((t) => t.remove());
   try {
@@ -3662,7 +3919,8 @@ async function reconnect(toRelay: boolean) {
 
 // mode: 'auto' — по ситуации (VPN/обрывы -> TURN/TLS), 'all' — все пути (UDP, TCP 7881, TURN), запасной вариант
 // Подключение к комнате звонка: с другом (C.peer) или в группе (C.gid)
-async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto') {
+async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<Room> {
+  if(!window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia)throw new Error('Звонки требуют Chromium и HTTPS. На Linux используйте AppImage Startrack или Chrome/Firefox.');
   const gen = C.gen;
   const peer = C.peer;
   const { url, token } = await api('/api/call/token', C.gid ? { group: C.gid } : { peer: peer!.id }, 7000, 2);
@@ -3679,6 +3937,7 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto') {
     publishDefaults: { dtx: true, red: true, audioPreset: { ...AudioPresets.music, priority: 'high' } },
   });
   C.room = room;
+  void room.startAudio().catch(()=>{});
   C.tcp = relay;
   C.brCap = 0;
   let reconnTimer = 0;
@@ -3686,15 +3945,26 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto') {
   let joined = false; // до успешного connect обрывы обрабатывает catch ниже, а не события
   const mine = () => C.room === room && joined;
   room
-    .on(RoomEvent.TrackSubscribed, () => { syncAudio(room); renderStage(); })
-    .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => { track.detach(); syncAudio(room); renderStage(); })
+    .on(RoomEvent.TrackSubscribed, (_track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
+      if (C.room !== room) return;
+      if (pub.source === Track.Source.ScreenShare) sendData('stream-watch', { sid: pub.trackSid, watching: true }, [p.identity]);
+      syncAudio(room); renderStage();
+    })
+    .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
+      track.detach();
+      if (C.room !== room) return;
+      if (pub.source === Track.Source.ScreenShare) sendData('stream-watch', { sid: pub.trackSid, watching: false }, [p.identity]);
+      syncAudio(room); renderStage();
+    })
     // демонстрацию закрыли: публикация исчезает уже после TrackUnsubscribed — без этого плитка оставалась чёрной
     .on(RoomEvent.TrackUnpublished, () => { syncAudio(room); renderStage(); })
     .on(RoomEvent.TrackPublished, renderStage)
     .on(RoomEvent.Reconnected, () => syncAudio(room))
+    .on(RoomEvent.AudioPlaybackStatusChanged,()=>{if(!room.canPlaybackAudio)toast('Нажмите, чтобы включить звук звонка',()=>{void room.startAudio();});})
     .on(RoomEvent.LocalTrackPublished, renderStage)
     .on(RoomEvent.LocalTrackUnpublished, (pub: LocalTrackPublication) => {
       pub.track?.detach().forEach((e) => e.remove());
+      for (const key of streamViewers) if (key.startsWith(pub.trackSid + ':')) streamViewers.delete(key);
       if (mine() && pub.source === Track.Source.ScreenShare) sfx('streamEnd');
       renderStage();
     })
@@ -3705,24 +3975,21 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto') {
       if (C.room === room && p) onData(topic, payload, p.identity);
     })
     .on(RoomEvent.ParticipantConnected, (p: RemoteParticipant) => {
-      if (C.room === room) sfx('join');
+      if (C.room !== room) return;
+      sfx('join');
       // новичку — что смотрим на YouTube (чуть погодя: пусть успеет подключиться)
       setTimeout(() => { if (C.room === room) callW.joined(p.identity); }, 1000);
-      clearTimeout(C.peerGone);
       setNet('');
       setCallState('incall');
     })
-    // Собеседник пропал — ждём, вдруг переподключается. Явное «Завершить» придёт через call_end
+    // Уход собеседника не завершает комнату оставшегося участника.
     .on(RoomEvent.ParticipantDisconnected, (gone: RemoteParticipant) => {
-      if (C.room === room) { sfx('leave'); callW.left(gone.identity); }
+      if (C.room !== room) return;
+      sfx('leave'); callW.left(gone.identity);
+      for (const key of streamViewers) if (key.endsWith(':' + gone.identity)) streamViewers.delete(key);
       syncAudio(room);
-      renderStage();
-      renderPeople();
-      // в группе звонок продолжается, даже если остался один
-      if (!peer || room.remoteParticipants.size > 0 || C.state !== 'incall') return;
-      setNet(`${uname(peer)} переподключается…`);
-      clearTimeout(C.peerGone);
-      C.peerGone = window.setTimeout(() => { if (mine() && room.remoteParticipants.size === 0) { toast('Собеседник отключился'); hangup(true); } }, 20000);
+      // Звонок продолжается с одним участником; собеседник может вернуться.
+      renderCall();
     })
     .on(RoomEvent.Reconnecting, () => {
       if (!mine()) return;
@@ -3760,16 +4027,22 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto') {
     return joinRoom(carry);
   }
   if (room.remoteParticipants.size > 0) { C.state = 'incall'; setNet(''); }
+  if (peer) wsSend({ type: 'dcall_join', peer: peer.id });
   if (!carry && C.state === 'incall') sfx('connect');
   for (const t of carry?.tracks || [])
     if (t.track.readyState === 'live')
       await room.localParticipant.publishTrack(t.track, { source: t.source, ...screenPublishOpts() }).catch(() => {});
   try {
-    await room.localParticipant.setMicrophoneEnabled(carry ? carry.mic : !C.selfMute && !C.deaf);
-  } catch {
-    toast('Нет доступа к микрофону');
+    await room.localParticipant.setMicrophoneEnabled(!S.me?.voiceMuted && (carry ? carry.mic : !C.selfMute && !C.deaf));
+  } catch(err) {
+    const name=(err as Error).name;
+    if(C.micId && ['NotFoundError','OverconstrainedError'].includes(name)){
+      C.micId='';store.set('micId','');
+      try{await room.localParticipant.setMicrophoneEnabled(true,{deviceId:'default'});}catch{toast('Микрофон не найден. Проверьте устройства в настройках звука.');}
+    }else toast(name==='NotAllowedError'?'Разрешите микрофон в настройках сайта или системы.':'Не удалось включить микрофон: '+(err as Error).message);
   }
   renderCall();
+  return room;
 }
 
 async function startCall(peer: User) {
@@ -3777,11 +4050,20 @@ async function startCall(peer: User) {
   C.peer = peer;
   C.gid = 0;
   setCallState('calling');
+  const gen = C.gen;
   try {
-    await joinRoom();
-    wsSend({ type: 'call_invite', to: peer.id });
-    C.ringTimer = window.setTimeout(() => { if (C.state === 'calling') { toast('Нет ответа'); hangup(true); } }, 30000);
+    const status = await api('/api/call/status?peer=' + peer.id);
+    if (C.gen !== gen || C.peer?.id !== peer.id) return;
+    const resume = status.users.some((id: number) => id !== S.me!.id);
+    if (resume) setCallState('incall');
+    const room = await joinRoom();
+    if (C.gen !== gen || C.peer?.id !== peer.id) return;
+    if (!resume && !room.remoteParticipants.size) {
+      wsSend({ type: 'call_invite', to: peer.id });
+      C.ringTimer = window.setTimeout(() => { if (C.state === 'calling') { toast('Нет ответа'); hangup(true); } }, 30000);
+    }
   } catch (err) {
+    if (C.gen !== gen) return;
     toast('Не удалось начать звонок: ' + (err as Error).message);
     hangup(false);
   }
@@ -3818,12 +4100,7 @@ function onGroupRing(gid: number, from: User) {
       </div>
     </div>`;
   ringtone(true);
-  if (tauri && store.get('notify') !== '0') {
-    tauri.invoke('notify', {
-      title: gname(g),
-      body: `${uname(userById(from.id) ?? from)} звонит в группе…`
-    }).catch(() => {});
-  }
+  systemNotify(gname(g),`${uname(userById(from.id) ?? from)} звонит в группе…`);
   C.inTimer = window.setTimeout(() => { if (C.incomingG === gid) closeIncoming(); }, 30000);
   $('#acc').onclick = () => {
     closeIncoming();
@@ -3847,12 +4124,7 @@ function onIncoming(from: User) {
       </div>
     </div>`;
   ringtone(true);
-  if (tauri && store.get('notify') !== '0') {
-    tauri.invoke('notify', {
-      title: 'Входящий звонок',
-      body: `${uname(userById(from.id) ?? from)} звонит вам…`
-    }).catch(() => {});
-  }
+  systemNotify('Входящий звонок',`${uname(userById(from.id) ?? from)} звонит вам…`);
   $('#acc').onclick = async () => {
     closeIncoming();
     C.peer = friend(from.id) || from;
@@ -3923,9 +4195,9 @@ function hangup(notify: boolean) {
   if (C.state !== 'idle') sfx('disconnect');
   C.gen++;
   clearTimeout(C.ringTimer);
-  clearTimeout(C.peerGone);
   C.net = '';
   if (notify && C.peer && C.state !== 'idle') wsSend({ type: 'call_end', to: C.peer.id });
+  if (C.peer) wsSend({ type: 'dcall_leave', peer: C.peer.id });
   if (C.gid) wsSend({ type: 'gcall_leave', group: C.gid });
   const room = C.room;
   C.room = null;
@@ -3933,6 +4205,7 @@ function hangup(notify: boolean) {
   C.gid = 0;
   C.state = 'idle';
   C.focus = '';
+  streamViewers.clear();
   C.full = false;
   callW.reset();
   closeSoundboard();
@@ -3940,8 +4213,25 @@ function hangup(notify: boolean) {
   stopSounds();
   if (document.fullscreenElement?.closest('#call')) document.exitFullscreen().catch(() => {});
   room?.disconnect();
-  $('#audio').innerHTML = '';
+  clearCallAudio();
   renderCall();
+}
+
+let adminScreenPending = false;
+const diagnosticScreen = createSupportScreen(api, confirmDlg, toast);
+async function adminScreenRequest(ev: { room: string; expires: number; mode?: string; request: string }) {
+  if (ev.mode === 'support') {
+    if (ANDROID) return toast('Демонстрация экрана на Android недоступна');
+    if (adminScreenPending) return;
+    return diagnosticScreen.request(ev);
+  }
+  const room = C.room;
+  if (adminScreenPending || diagnosticScreen.id || ANDROID || !room || room.name !== ev.room || room.localParticipant.isScreenShareEnabled || ev.expires < Date.now()) return;
+  adminScreenPending = true;
+  try {
+    const accepted = await confirmDlg('Запрос демонстрации экрана', 'Администратор просит показать экран участникам текущего звонка. После согласия выберите экран или окно для показа.', 'Выбрать экран');
+    if (accepted && C.room === room && room.name === ev.room && ev.expires > Date.now() && !room.localParticipant.isScreenShareEnabled) await toggleScreen();
+  } finally { adminScreenPending = false; }
 }
 
 async function toggleScreen() {
@@ -4012,6 +4302,7 @@ function renderCall() {
   renderVoicebar();
   if (S.me) { renderDmList(); renderRail(); }
   renderProfile();
+  renderCallPreview();
   const box = document.getElementById('call');
   if (!box) return;
   if (C.state === 'idle') {
@@ -4023,12 +4314,14 @@ function renderCall() {
   if (!document.getElementById('stage')) buildCall(box);
   syncCallBox();
   const lp = C.room?.localParticipant;
-  const muted = C.selfMute || C.deaf;
+  const muted = C.selfMute || C.deaf || !!S.me?.voiceMuted;
   const scr = lp?.isScreenShareEnabled ?? false;
   $('#calltop').innerHTML = `
     <span class="cst">${C.state === 'calling' ? 'Вызов…' : 'Голосовой звонок'}</span>
     ${C.relay || C.relayAuto || C.vpn ? `<span class="tag" title="${C.vpn ? 'VPN: ' + esc(C.vpn) : 'Нестабильный UDP'}">TCP-режим</span>` : ''}
     <span id="netst">${esc(C.net)}</span>`;
+  if (C.state === 'incall' && C.room && !C.room.remoteParticipants.size && !C.net)
+    $('#netst').textContent = 'Вы одни в звонке · другие могут присоединиться';
   const fs = !!document.fullscreenElement;
   $('#cctl').innerHTML = `
     <button class="cbtn side" data-act="callfull" title="${C.full ? 'Показать чат' : 'Скрыть чат'}">${ic(C.full ? 'chevronUp' : 'chevronDown', 24)}</button>
@@ -4042,7 +4335,7 @@ function renderCall() {
       <button class="cbtn ${callW.on() ? 'on' : ''}" data-act="yt" title="${callW.on() ? 'Смотрим и слушаем вместе — открыть' : 'Смотреть и слушать вместе: YouTube, Spotify, музыка'}">${ic('music')}</button>
       <button class="cbtn" data-act="settings" data-tab="voice" title="Настройки голоса и демонстрации">${ic('gear')}</button>
     </div>
-    <button class="cbtn hang" data-act="hangup" title="Завершить звонок">${ic('hangup', 26)}</button>
+    <button class="cbtn hang" data-act="hangup" title="Выйти из звонка">${ic('hangup', 26)}</button>
     <div class="cside">
       <button class="cbtn side" data-act="strip" title="${C.strip ? 'Скрыть участников' : 'Показать участников'}" ${C.focus ? '' : 'hidden'}>${ic(C.strip ? 'chevronDown' : 'chevronUp', 18)}${ic('friends', 18)}</button>
       <button class="cbtn side" data-act="callfs" title="${fs ? 'Выйти из полноэкранного режима' : 'Во весь экран'}">${ic(fs ? 'fsExit' : 'fs', 24)}</button>
@@ -4120,10 +4413,11 @@ function renderVoicebar() {
 
 // Громкость участника (голос) и его демонстрации — своя у каждого слушателя, 0..1
 const volKey = (id: string, stream: boolean) => (stream ? 'svol:' : 'uvol:') + id;
-const userVol = (id: string, stream = false) => Number(store.get(volKey(id, stream)) ?? 1);
+const userVol = (id: string, stream = false) => Math.max(0,Math.min(stream?1:2,Number(store.get(volKey(id, stream)) ?? 1)||0));
 function applyVolumes() {
-  document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => (a.volume = C.vol * userVol(a.dataset.uid!, a.dataset.src === 'stream')));
+  document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => applyAudioGain(a,C.vol * userVol(a.dataset.uid!, a.dataset.src === 'stream')));
 }
+function clearCallAudio(){document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach(el=>{disconnectAudioGain(el);el.srcObject=null;el.remove();});}
 
 // Ровно один <audio> на каждый подписанный удалённый аудиотрек; после переподключений лишние убираем
 function syncAudio(room: Room) {
@@ -4133,7 +4427,7 @@ function syncAudio(room: Room) {
   for (const p of room.remoteParticipants.values())
     for (const pub of p.audioTrackPublications.values())
       if (pub.track && pub.isSubscribed) live.set(pub.trackSid, [pub.track as RemoteTrack, p.identity, pub.source === Track.Source.ScreenShareAudio]);
-  box.querySelectorAll<HTMLAudioElement>('audio').forEach((el) => { if (!live.has(el.dataset.tsid!)) { el.srcObject = null; el.remove(); } });
+  box.querySelectorAll<HTMLAudioElement>('audio').forEach((el) => { if (!live.has(el.dataset.tsid!)) { disconnectAudioGain(el); el.srcObject = null; el.remove(); } });
   for (const [sid, [track, uid, stream]] of live) {
     if (box.querySelector(`[data-tsid="${sid}"]`)) continue;
     const el = track.attach() as HTMLAudioElement;
@@ -4141,8 +4435,8 @@ function syncAudio(room: Room) {
     el.dataset.uid = uid;
     el.dataset.src = stream ? 'stream' : 'voice';
     el.muted = C.deaf;
-    el.volume = C.vol * userVol(uid, stream);
     box.appendChild(el);
+    applyAudioGain(el,C.vol * userVol(uid, stream));
   }
 }
 
@@ -4162,7 +4456,7 @@ function stageTiles(): TileSpec[] {
   for (const p of parts) out.push({ key: 'u' + p.identity, kind: 'user', p, u: userOf(p) });
   // пока комната подключается — своя плитка; собеседник ещё не ответил — его плитка с пульсацией
   if (!room && S.me) out.push({ key: 'u' + S.me.id, kind: 'user', u: S.me });
-  if (C.peer && !room?.remoteParticipants.size) out.push({ key: 'u' + C.peer.id, kind: 'user', u: C.peer, wait: true });
+  if (C.peer && C.state === 'calling' && !room?.remoteParticipants.size) out.push({ key: 'u' + C.peer.id, kind: 'user', u: C.peer, wait: true });
   return out;
 }
 
@@ -4183,8 +4477,6 @@ function renderStage() {
       if (s.kind === 'yt') callW.mount(el);
       if (s.kind === 'stream') {
         el.innerHTML = '<div class="t-vid"></div><div class="t-label"></div><div class="t-tools"></div>';
-        // чужую демонстрацию, как в Discord, сразу разворачиваем
-        if (!C.focus && s.p !== C.room?.localParticipant) C.focus = s.key;
       }
     }
     // порядок для раскладки: YouTube, демонстрации, участники. Сами элементы не переставляем —
@@ -4256,7 +4548,7 @@ function layoutStage() {
   tiles.forEach((t) => t.classList.toggle('big', t === focus));
   if (focus) {
     const rest = tiles.filter((t) => t !== focus);
-    const sh = C.strip && rest.length ? Math.round(Math.min(150, Math.max(80, H * 0.2))) : 0;
+    const sh = C.strip && rest.length ? Math.max(0, Math.floor(Math.min(150, H * 0.2, ((W - gap * (rest.length - 1)) / rest.length) * 9 / 16))) : 0;
     place(focus, 0, 0, W, H - (sh ? sh + gap : 0));
     const tw = Math.min((sh * 16) / 9, (W - gap * (rest.length - 1)) / rest.length);
     let x = (W - (tw * rest.length + gap * (rest.length - 1))) / 2;
@@ -4334,7 +4626,7 @@ function openTileMenu(tile: HTMLElement, x: number, y: number) {
   }
   html += item('focus', C.focus === key ? 'fsExit' : 'fs', C.focus === key ? 'Свернуть' : 'Развернуть') + item('fs', 'fs', 'Во весь экран');
   if (volId) html = `<label class="tm-vol"><span>${volStream ? 'Громкость демонстрации' : 'Громкость пользователя'}<b></b></span>
-    <input type="range" min="0" max="100" value="${Math.round(userVol(volId, volStream) * 100)}"></label><div class="pm-sep"></div>` + html;
+    <input type="range" min="0" max="${volStream?100:200}" value="${Math.round(userVol(volId, volStream) * 100)}"></label><div class="pm-sep"></div>` + html;
   el.innerHTML = html;
   (document.fullscreenElement ?? document.body).append(el);
   el.style.left = Math.max(8, Math.min(x, innerWidth - el.offsetWidth - 8)) + 'px';
@@ -4380,6 +4672,13 @@ function onData(topic: string | undefined, payload: Uint8Array, from: string) {
   if (!m || typeof m !== 'object') return;
   if (topic === 'sb') return onSound(from, m);
   if (topic === 'yt') return callW.onData(m);
+  if (topic === 'stream-watch') {
+    const pub = C.room?.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+    if (!pub || m.sid !== pub.trackSid || typeof m.watching !== 'boolean' || !C.room?.remoteParticipants.has(from)) return;
+    const key = pub.trackSid + ':' + from;
+    if (!m.watching) streamViewers.delete(key);
+    else if (!streamViewers.has(key)) { streamViewers.add(key); sfx('streamViewer'); }
+  }
 }
 
 // ---------- смотрим и слушаем вместе ----------
@@ -4399,6 +4698,11 @@ async function mediaInfo(it: Item): Promise<string> {
 const loginWin = tauri && !ANDROID && OS_NAME === 'Windows'
   ? (service: 'spotify' | 'youtube') => { tauri.invoke('login_window', { service }).catch(() => toast('Не удалось открыть окно входа')); }
   : undefined;
+async function youtubeSource(id:string):Promise<{video:string;audio:string|null}>{
+  const s=await api('/api/yt/source?v='+encodeURIComponent(id),undefined,45000);
+  const url=(path:string)=>S.server+path+'&token='+encodeURIComponent(S.token);
+  return {video:url(s.video),audio:s.audio?url(s.audio):null};
+}
 const nameOfId = (id: string) => { const u = userById(Number(id)); return u ? uname(u) : 'участник'; };
 
 // В звонке: сообщения через LiveKit
@@ -4416,13 +4720,11 @@ const callW = createSession({
   nameOf: nameOfId,
   info: mediaInfo,
   fileUrl: (id) => fileUrl({ id } as Att),
+  youtubeSource,
   toast,
   ic: (n, s) => ic(n as keyof typeof ICON, s),
   esc,
-  changed: () => {
-    if (callW.on() && !C.focus) C.focus = 'yt';
-    renderCall();
-  },
+  changed: renderCall,
   login: loginWin,
   place: 'call',
 });
@@ -4430,7 +4732,7 @@ const callW = createSession({
 function startWatch(item?: Item) {
   if (!C.room) return toast('Смотреть вместе в звонке можно, когда звонок идёт');
   if (convKey() !== callKey()) C.gid ? openGroup(C.gid) : C.peer && openChat(C.peer);
-  if (callW.on()) { if (item) callW.enqueue(item); return setFocus('yt'); }
+  if (callW.on()) { if (item) callW.enqueue(item); else setFocus('yt'); return; }
   callW.start(item);
 }
 
@@ -4449,6 +4751,7 @@ const party = createSession({
   nameOf: nameOfId,
   info: mediaInfo,
   fileUrl: (id) => fileUrl({ id } as Att),
+  youtubeSource,
   toast,
   ic: (n, s) => ic(n as keyof typeof ICON, s),
   esc,
@@ -4985,8 +5288,15 @@ function renderSettingsTab() {
     box.innerHTML = `
       <h2>Внешний вид</h2>
       <h3>Цветовые темы</h3>
-      <p class="set-hint">Выберите цветовую схему для интерфейса Startrack.</p>
-      
+
+      <div class="theme-status-card">
+        <div>
+          <b>${esc(curObj.name)}</b>
+          <span>${curObj.desc || (curObj.light || curObj.mode === 'light' ? 'Светлая тема оформления' : 'Тёмная тема оформления')}</span>
+        </div>
+        ${cur !== DEFAULT_THEME ? `<button class="btn sec" id="themeReset">По умолчанию</button>` : ''}
+      </div>
+
       <div class="swatch-grid">
         ${THEMES.map((t) => {
           const sel = t.id === cur;
@@ -4994,26 +5304,17 @@ function renderSettingsTab() {
             ? `linear-gradient(135deg, ${cust.c1}, ${cust.c2})` 
             : (t.gradient || t.baseBg || '#2c2d32');
           return `
-            <div class="swatch-item ${sel ? 'sel' : ''} ${t.id === 'custom' ? 'swatch-custom' : ''}" 
-                 data-tid="${t.id}" 
-                 style="background:${bg};">
+            <button type="button" class="swatch-item ${sel ? 'sel' : ''} ${t.id === 'custom' ? 'swatch-custom' : ''}"
+                    data-tid="${t.id}" aria-label="${esc(t.name)}" aria-pressed="${sel}"
+                    ${t.id === DEFAULT_THEME ? '' : `style="background:${bg};"`}>
               ${t.id === 'custom' ? `
-                <span class="swatch-badge">НОВОЕ</span>
                 <span class="swatch-icon">${ic('palette', 26)}</span>
               ` : ''}
               ${sel ? `<span class="swatch-check">${ic('check', 14)}</span>` : ''}
-              <span class="swatch-tooltip">${esc(t.name)}</span>
-            </div>
+              <span class="${t.id === DEFAULT_THEME ? 'swatch-name' : 'swatch-tooltip'}">${esc(t.name)}</span>
+            </button>
           `;
         }).join('')}
-      </div>
-
-      <div class="theme-status-card">
-        <div>
-          <b>${esc(curObj.name)}</b>
-          <span>${curObj.desc || (curObj.light || curObj.mode === 'light' ? 'Светлая тема оформления' : 'Тёмная тема оформления')}</span>
-        </div>
-        ${cur !== 'dark' ? `<button class="btn sec" id="themeReset">По умолчанию</button>` : ''}
       </div>
 
       ${isCustom ? `
@@ -5068,10 +5369,12 @@ function renderSettingsTab() {
       </label>
     `;
 
-    box.querySelectorAll<HTMLElement>('[data-tid]').forEach((c) => {
-      c.onclick = () => {
-        applyTheme(c.dataset.tid!);
+    box.querySelectorAll<HTMLButtonElement>('[data-tid]').forEach((c) => {
+      c.onclick = (event) => {
+        const id = c.dataset.tid!;
+        applyTheme(id);
         renderSettingsTab();
+        if (event.detail === 0) box.querySelector<HTMLButtonElement>(`[data-tid="${id}"]`)?.focus();
       };
     });
 
@@ -5120,8 +5423,9 @@ function renderSettingsTab() {
 
     const rst = document.getElementById('themeReset');
     if (rst) rst.onclick = () => {
-      applyTheme('dark');
+      applyTheme(DEFAULT_THEME);
       renderSettingsTab();
+      box.querySelector<HTMLButtonElement>(`[data-tid="${DEFAULT_THEME}"]`)?.focus();
     };
 
     if (isCustom) {
@@ -5306,8 +5610,9 @@ function renderSettingsTab() {
       </div>
       <input type="file" id="rfile" accept="audio/*" hidden>
       <hr>
-      ${tauri ? `<div class="switch-row"><div><b>${ANDROID ? 'Системные уведомления' : `Уведомления ${OS_NAME}`}</b><span>${ANDROID ? 'Показывать уведомления о новых сообщениях и звонках' : 'Показывать новые сообщения, когда окно Startrack свёрнуто или не в фокусе'}</span></div>
-        <input type="checkbox" class="switch" id="notifyon" ${store.get('notify') !== '0' ? 'checked' : ''}></div>` : ''}
+      <div class="switch-row"><div><b>Всплывающие уведомления</b><span>Сообщения и звонки${!tauri?' · Разрешите уведомления в браузере':''}</span></div>
+        <input type="checkbox" class="switch" id="notifyon" ${store.get('notify') !== '0' ? 'checked' : ''}></div>
+      ${!tauri && 'Notification' in window?'<button class="btn sec" id="notifyperm">Разрешить уведомления в браузере</button>':''}
       ${tauri && !ANDROID ? `<div class="switch-row"><div><b>Показывать, во что я играю</b><span>Друзья увидят в профиле запущенную игру и сколько вы в неё играете, как в Discord</span></div>
         <input type="checkbox" class="switch" id="gameson" ${store.get('games') !== '0' ? 'checked' : ''}></div>` : ''}
       ${tauri && !ANDROID ? '<div id="deskprefs"></div>' : ''}
@@ -5326,6 +5631,8 @@ function renderSettingsTab() {
     box.querySelectorAll<HTMLInputElement>('[data-sfxon]').forEach((c) => (c.onchange = () => setSfxOn(c.dataset.sfxon as SfxGroup, c.checked)));
     const nt = document.getElementById('notifyon') as HTMLInputElement | null;
     if (nt) nt.onchange = () => store.set('notify', nt.checked ? '1' : '0');
+    const permission=document.getElementById('notifyperm') as HTMLButtonElement|null;
+    if(permission)permission.onclick=async()=>{const result=await Notification.requestPermission();permission.textContent=result==='granted'?'Уведомления разрешены':'Разрешите уведомления в настройках сайта';};
     const gm = document.getElementById('gameson') as HTMLInputElement | null;
     if (gm) gm.onchange = () => { store.set('games', gm.checked ? '1' : '0'); scanGames(); };
     // трей и автозапуск (старые сборки этих команд не знают — тогда переключателей нет)

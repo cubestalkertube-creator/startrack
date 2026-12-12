@@ -1,5 +1,5 @@
 // Startrack API: аккаунты, друзья, личные сообщения, группы и файлы, сигналинг звонков.
-// Медиа (голос/видео/демонстрация) идёт через LiveKit SFU, здесь только выдаём токены.
+// Медиа звонков идёт через LiveKit SFU. Диагностический показ экрана использует API отдельно.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,8 +7,15 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { WebSocketServer } from 'ws';
-import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 import { initVerity } from './verity.js';
+import { initApps } from './apps.js';
+import { createDirectCalls } from './direct-calls.js';
+import { createTyping } from './typing.js';
+import { createSupportScreens } from './support-screens.js';
+import { initChatFeatures } from './chat-features.js';
+import { serveWeb } from './web.js';
+import { createYoutubeRelay } from './youtube-relay.js';
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -74,6 +81,9 @@ addColumn('messages', 'pinned_at', 'INTEGER');
 addColumn('messages', 'pinned_by', 'INTEGER');
 addColumn('messages', 'album', 'TEXT');
 addColumn('files', 'grp', 'INTEGER');
+addColumn('files', 'media', 'TEXT');
+addColumn('files', 'duration', 'REAL');
+addColumn('messages', 'reply', 'INTEGER');
 db.exec('CREATE INDEX IF NOT EXISTS messages_grp ON messages (grp, id)');
 db.exec('CREATE INDEX IF NOT EXISTS messages_album ON messages (album)');
 db.exec('CREATE INDEX IF NOT EXISTS messages_pin_grp ON messages (grp, pinned_at)');
@@ -125,6 +135,7 @@ addColumn('users', 'banned', 'INTEGER');
 addColumn('users', 'ban_reason', 'TEXT');
 addColumn('users', 'tokver', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('users', 'seen', 'INTEGER');
+addColumn('users', 'voice_muted', 'INTEGER NOT NULL DEFAULT 0');
 
 const AVATARS_DIR = path.join(DATA_DIR, 'avatars');
 const GIFS_DIR = path.join(DATA_DIR, 'gifs');
@@ -149,7 +160,7 @@ const q = {
   userById: db.prepare(`SELECT ${cols('users')} FROM users WHERE id = ?`),
   userPassById: db.prepare('SELECT pass, tokver FROM users WHERE id = ?'),
   setPass: db.prepare('UPDATE users SET pass = ?, tokver = tokver + 1 WHERE id = ?'),
-  authUser: db.prepare(`SELECT ${cols('users')}, banned, tokver FROM users WHERE id = ?`),
+  authUser: db.prepare(`SELECT ${cols('users')}, banned, tokver, voice_muted FROM users WHERE id = ?`),
   seen: db.prepare('UPDATE users SET seen = ? WHERE id = ?'),
   addUser: db.prepare('INSERT INTO users (username, pass, created) VALUES (?, ?, ?)'),
   setProfile: db.prepare('UPDATE users SET display = ?, bio = ?, pronouns = ?, custom = ?, bcolor = ? WHERE id = ?'),
@@ -167,7 +178,7 @@ const q = {
   msg: db.prepare('SELECT * FROM messages WHERE id = ?'),
   msgFull: db.prepare(`
     SELECT m.*, u.username AS sname, pu.username AS pinned_by_name,
-      f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif
+      f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration
     FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.id = ?`),
@@ -175,37 +186,37 @@ const q = {
   delMsg: db.prepare('DELETE FROM messages WHERE id = ?'),
   delFile: db.prepare('DELETE FROM files WHERE id = ?'),
   history: db.prepare(`
-    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.id < ?
     ORDER BY m.id DESC LIMIT ?`),
   historyAfter: db.prepare(`
-    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.id > ?
     ORDER BY m.id ASC LIMIT ?`),
   pinnedDm: db.prepare(`
-    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.pinned_at IS NOT NULL
     ORDER BY m.pinned_at DESC, m.id DESC`),
   // в группе показываем и ник автора: он мог уже выйти из группы
   groupHistory: db.prepare(`
-    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.grp = ? AND m.id < ?
     ORDER BY m.id DESC LIMIT ?`),
   groupHistoryAfter: db.prepare(`
-    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.grp = ? AND m.id > ?
     ORDER BY m.id ASC LIMIT ?`),
   pinnedGroup: db.prepare(`
-    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif FROM messages m
+    SELECT m.*, u.username AS sname, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.grp = ? AND m.pinned_at IS NOT NULL
     ORDER BY m.pinned_at DESC, m.id DESC`),
-  addFile: db.prepare('INSERT INTO files (id, sender, recipient, name, size, type, w, h, created, grp, gif) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  addFile: db.prepare('INSERT INTO files (id, sender, recipient, name, size, type, w, h, created, grp, gif, media, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   file: db.prepare('SELECT * FROM files WHERE id = ?'),
   setFileGif: db.prepare('UPDATE files SET gif = ? WHERE id = ?'),
   gifs: db.prepare('SELECT hash, w, h FROM gifs WHERE uid = ? ORDER BY created DESC'),
@@ -255,13 +266,14 @@ const q = {
   setMusic: db.prepare('UPDATE users SET music = ?, music_title = ? WHERE id = ?'),
 };
 
-const msgOut = (m) => ({
+const msgOut = (m) => chatFeatures.decorate({
   id: m.id, sender: m.sender, recipient: m.recipient, text: m.text, created: m.created,
-  file: m.file ? { id: m.file, name: m.fname, size: m.fsize, type: m.ftype, w: m.fw, h: m.fh, gif: m.fgif || null } : null,
+  file: m.file ? { id: m.file, name: m.fname, size: m.fsize, type: m.ftype, w: m.fw, h: m.fh, gif: m.fgif || null, media: m.fmedia || null, duration: m.fduration || null } : null,
   album: m.album || null,
   pinned_at: m.pinned_at || null,
   pinned_by: m.pinned_by || null,
   ...(m.pinned_by_name ? { pinned_by_name: m.pinned_by_name } : {}),
+  reply: m.reply,
   ...(m.grp ? { grp: m.grp, kind: m.kind || null, sname: m.sname } : {}),
 });
 
@@ -293,6 +305,17 @@ function verify(token) {
 
 // --- realtime ---
 const sockets = new Map(); // userId -> Set<ws>
+const dcalls = createDirectCalls(push);
+const supportScreens = createSupportScreens(push);
+const typing = createTyping((uid, target, active) => {
+  const ids = target.group ? memberIds(target.group) : [target.peer];
+  for (const id of ids) if (id !== uid) push(id, {
+    type: 'typing', conv: target.group ? 'g' + target.group : 'u' + uid, user: uid, active,
+  });
+});
+const typingTarget = (uid, peer = 0, group = 0) => ({
+  key: group ? groupRoom(group) : roomFor(uid, peer), peer, group,
+});
 const online = (id) => sockets.has(id);
 function push(userId, event) {
   const data = JSON.stringify(event);
@@ -326,7 +349,7 @@ function pub(u) {
   };
 }
 // себе показываем выбранный статус (в том числе «невидимку»)
-const selfView = (u) => ({ ...pub(u), status: STATUSES.includes(u.status) ? u.status : 'online', online: true, game: gameOf(u.id) });
+const selfView = (u) => ({ ...pub(u), status: STATUSES.includes(u.status) ? u.status : 'online', online: true, game: gameOf(u.id), voiceMuted: !!q.authUser.get(u.id)?.voice_muted });
 
 const shown = new Map(); // id -> статус, который последним разослали контактам
 function announce(id) {
@@ -472,6 +495,18 @@ function setImage(id, kind, name) {
   q.setImage[kind].run(name, id);
   if (old) fs.rmSync(path.join(AVATARS_DIR, old), { force: true });
 }
+// Одинаковые ограничения для редактора владельца и админки.
+function saveProfile(u, b) {
+  const str = (k, max, oneLine = true) => {
+    if (b[k] === undefined) return u[k] || '';
+    const s = String(b[k] ?? '');
+    return (oneLine ? s.replace(/\s+/g, ' ') : s.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n')).trim().slice(0, max);
+  };
+  const bcolor = b.bcolor === undefined ? u.bcolor || '' : String(b.bcolor || '');
+  if (bcolor && !/^#[0-9a-f]{6}$/i.test(bcolor)) throw [400, 'Неверный цвет баннера'];
+  q.setProfile.run(str('display', 32), str('bio', 190, false), str('pronouns', 40), str('custom', 128), bcolor, u.id);
+  for (const kind of ['avatar', 'banner']) if (b[kind] === null) setImage(u.id, kind, null);
+}
 function isFriend(a, b) {
   const r = q.rel.get(a, b, b, a);
   return r && r.status === 'accepted';
@@ -558,11 +593,12 @@ function memberGroup(me, gid) {
   return g;
 }
 // Сообщение в группу (и системное: «X добавил(а) Y» и т.п.) — всем участникам через WebSocket
-function groupMsg(gid, sender, text, kind = null, file = null, album = null) {
+function groupMsg(gid, sender, text, kind = null, file = null, reply = null, album = null) {
   const created = Date.now();
   const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind, album);
-  const msg = { id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, album, pinned_at: null, pinned_by: null, grp: gid, kind, sname: sender.username };
+  const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, album, pinned_at: null, pinned_by: null, grp: gid, kind, sname: sender.username }, reply);
   pushGroup(gid, { type: 'message', msg });
+  if (!kind) typing.stop(sender.id, typingTarget(sender.id, 0, gid));
   return msg;
 }
 // Друзья, которых можно добавить в группу: только свои друзья, без повторов
@@ -638,19 +674,24 @@ function userFacts(id) {
     gameOf(id) && `Сейчас играет в ${gameOf(id).name}`,
   ].filter(Boolean);
 }
-const verity = initVerity(db, { addColumn, push, userFacts });
+const apps = initApps(db);
+const verity = initVerity(db, { addColumn, push, userFacts, apps });
+const chatFeatures = initChatFeatures({ db, q, isFriend, isMember, memberIds, push, pushGroup, filesDir: FILES_DIR, postFile, verify });
+const youtubeRelay = createYoutubeRelay({ verify });
 
 // --- http ---
 const routes = {
+  ...chatFeatures.routes,
+  ...apps.routes,
   ...verity.routes,
   'POST /api/register': async (_u, b) => {
     const username = String(b.username || '').trim();
     if (!/^[\p{L}\d_.-]{2,32}$/u.test(username)) throw [400, 'Ник: 2-32 символа, буквы/цифры/_.-'];
     if (String(b.password || '').length < 6) throw [400, 'Пароль минимум 6 символов'];
-    if (!b.tos_agreed) throw [400, 'Необходимо подтвердить согласие с Пользовательским соглашением'];
+    if (b.tos_agreed === false) throw [400, 'Необходимо подтвердить согласие с Пользовательским соглашением'];
     if (q.userByName.get(username)) throw [409, 'Ник занят'];
     const id = Number(q.addUser.run(username, hashPass(b.password), Date.now()).lastInsertRowid);
-    q.setTosVer.run(1, id);
+    if (b.tos_agreed) q.setTosVer.run(1, id);
     q.seen.run(Date.now(), id);
     return { token: sign(id), user: selfView(q.userById.get(id)) };
   },
@@ -665,15 +706,7 @@ const routes = {
   'GET /api/me': async (me) => selfView(me),
   // Свой профиль: присланные поля меняем, остальные не трогаем; avatar/banner: null — убрать картинку
   'POST /api/me/profile': async (me, b) => {
-    const str = (k, max, oneLine = true) => {
-      if (b[k] === undefined) return me[k] || '';
-      const s = String(b[k] ?? '');
-      return (oneLine ? s.replace(/\s+/g, ' ') : s.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n')).trim().slice(0, max);
-    };
-    const bcolor = b.bcolor === undefined ? me.bcolor || '' : String(b.bcolor || '');
-    if (bcolor && !/^#[0-9a-f]{6}$/i.test(bcolor)) throw [400, 'Неверный цвет баннера'];
-    q.setProfile.run(str('display', 32), str('bio', 190, false), str('pronouns', 40), str('custom', 128), bcolor, me.id);
-    for (const kind of ['avatar', 'banner']) if (b[kind] === null) setImage(me.id, kind, null);
+    saveProfile(me, b);
     pushProfile(me.id);
     return selfView(q.userById.get(me.id));
   },
@@ -771,11 +804,13 @@ const routes = {
     const text = String(b.text || '').trim().slice(0, 4000);
     if (!text) throw [400, 'Пустое сообщение'];
     if (!isFriend(me.id, peer)) throw [403, 'Писать можно только друзьям'];
+    const reply = chatFeatures.validateReply(me, peer, 0, b.reply);
     const created = Date.now();
     const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null, null);
-    const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null, album: null, pinned_at: null, pinned_by: null };
+    const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null, album: null, pinned_at: null, pinned_by: null }, reply);
     push(peer, { type: 'message', msg });
     push(me.id, { type: 'message', msg });
+    typing.stop(me.id, typingTarget(me.id, peer));
     return msg;
   },
   'GET /api/messages/pinned': async (me, _b, url) => {
@@ -892,6 +927,7 @@ const routes = {
     const u = q.userById.get(uid);
     if (!u || !isMember(g.id, uid)) throw [404, 'Участник не найден'];
     groupMsg(g.id, me, u.username, self ? 'leave' : 'kick');
+    typing.stop(uid, typingTarget(uid, 0, g.id));
     q.delMember.run(g.id, uid);
     kickFromCall(g.id, uid);
     push(uid, { type: 'groups' });
@@ -1064,7 +1100,7 @@ const routes = {
     }
     const text = String(b.text || '').trim().slice(0, 4000);
     if (!text) throw [400, 'Пустое сообщение'];
-    return groupMsg(g.id, me, text);
+    return groupMsg(g.id, me, text, null, null, chatFeatures.validateReply(me, 0, g.id, b.reply));
   },
   'GET /api/gifs': async (me) => q.gifs.all(me.id),
   // ★ на гифке в чате: в избранное
@@ -1141,7 +1177,16 @@ const routes = {
     }
     return spInfo.get(id);
   },
+  // Диагностический показ экрана не требует подключения к LiveKit.
+  'POST /api/support/screen/start': (me, b) => supportScreens.start(me.id, String(b.request || '')),
+  'POST /api/support/screen/frame': (me, b) => supportScreens.frame(me.id, b),
+  'POST /api/support/screen/stop': (me, b) => supportScreens.finish(me.id, b),
   // Токен в LiveKit-комнату звонка с другом или в группе
+  'GET /api/call/status': async (me, _b, url) => {
+    const peer = Number(url.searchParams.get('peer'));
+    if (!isFriend(me.id, peer)) throw [403, 'Звонить можно только друзьям'];
+    return { users: dcalls.users(me.id, peer) };
+  },
   'POST /api/call/token': async (me, b) => {
     let room;
     if (b.group) room = groupRoom(memberGroup(me, b.group).id);
@@ -1150,8 +1195,9 @@ const routes = {
       if (!isFriend(me.id, peer)) throw [403, 'Звонить можно только друзьям'];
       room = roomFor(me.id, peer);
     }
-    const at = new AccessToken(LK_KEY, LK_SECRET, { identity: String(me.id), name: me.username, ttl: '6h' });
-    at.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true });
+    const at = new AccessToken(LK_KEY, LK_SECRET, { identity: String(me.id), name: me.username, ttl: '1m' });
+    at.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true,
+      canPublishSources: sourceIds(!!me.voice_muted) });
     return { url: LK_URL, token: await at.toJwt(), room };
   },
 };
@@ -1169,12 +1215,12 @@ function fileTarget(me, gid, peer) {
   if (!gid && !isFriend(me.id, peer)) throw [403, 'Отправлять файлы можно только друзьям'];
 }
 // Сообщение с уже сохранённым на диске вложением meta — в личку или в группу
-function postFile(me, peer, gid, meta, text = '', album = null) {
-  q.addFile.run(meta.id, me.id, peer, meta.name, meta.size, meta.type, meta.w, meta.h, Date.now(), gid || null, meta.gif ?? null);
-  if (gid) return groupMsg(gid, me, text, null, meta, album);
+function postFile(me, peer, gid, meta, reply = null, text = '', album = null) {
+  q.addFile.run(meta.id, me.id, peer, meta.name, meta.size, meta.type, meta.w, meta.h, Date.now(), gid || null, meta.gif ?? null, meta.media ?? null, meta.duration ?? null);
+  if (gid) return groupMsg(gid, me, text, null, meta, reply, album);
   const created = Date.now();
   const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, meta.id, null, null, album);
-  const msg = { id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: meta, album, pinned_at: null, pinned_by: null };
+  const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: meta, album, pinned_at: null, pinned_by: null }, reply);
   push(peer, { type: 'message', msg });
   push(me.id, { type: 'message', msg });
   return msg;
@@ -1188,13 +1234,15 @@ async function uploadFile(req, res, url, send) {
   const gid = Number(url.searchParams.get('group')) || 0;
   const peer = gid ? 0 : Number(url.searchParams.get('peer'));
   try { fileTarget(me, gid, peer); } catch (e) { return send(e[0], { error: e[1] }); }
+  let reply;
+  try { reply = chatFeatures.validateReply(me, peer, gid, url.searchParams.get('reply')); } catch(e) { return send(e[0], {error:e[1]}); }
   const size = Number(req.headers['content-length']);
   if (!size) return send(400, { error: 'Пустой файл' });
   if (size > MAX_FILE) return send(413, { error: `Файл больше ${MAX_FILE / 1048576} МБ` });
   const disk = fs.statfsSync(FILES_DIR);
   if (disk.bavail * disk.bsize - size < MIN_FREE) return send(507, { error: 'На сервере закончилось место' });
   const name = String(url.searchParams.get('name') || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 200) || 'file';
-  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  const ct = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
   const type = /^[\w.+-]+\/[\w.+-]+$/.test(ct) ? ct : 'application/octet-stream';
   const dim = (k) => { const v = Math.round(Number(url.searchParams.get(k))); return v > 0 && v < 1e5 ? v : null; };
   const albumRaw = String(url.searchParams.get('album') || '').trim();
@@ -1220,9 +1268,12 @@ async function uploadFile(req, res, url, send) {
     return res.headersSent || res.destroyed || send(400, { error: 'Загрузка прервалась' });
   }
   const meta = { id, name, size, type, w: dim('w'), h: dim('h'), gif: hash?.digest('hex') ?? null };
+  if (url.searchParams.get('media') === 'voice' && type.startsWith('audio/')) meta.media = 'voice';
+  const duration=Number(url.searchParams.get('duration'));
+  if(meta.media==='voice' && duration>0 && duration<=300)meta.duration=duration;
   // из группы могли выйти, пока файл грузился
   if (gid && !isMember(gid, me.id)) { fs.rmSync(file, { force: true }); return send(404, { error: 'Группа не найдена' }); }
-  send(200, postFile(me, peer, gid, meta, text, album));
+  send(200, postFile(me, peer, gid, meta, reply, text, album));
 }
 
 // Небольшой файл целиком в память (картинки профиля, гифки, звуки); null — загрузка прервалась
@@ -1249,8 +1300,8 @@ const sizeError = (req, max, what) => {
 
 // Аватарка или баннер (?kind=banner): тело — картинка, уже обрезанная и уменьшенная клиентом
 const MAGIC = { png: /^\x89PNG/, jpg: /^\xff\xd8\xff/, gif: /^GIF8/, webp: /^RIFF....WEBP/s };
-async function uploadImage(req, res, url, send) {
-  const me = verify(bearer(req));
+async function uploadImage(req, res, url, send, target = null) {
+  const me = target || verify(bearer(req));
   if (!me) return send(401, { error: 'Нужно войти' });
   const kind = url.searchParams.get('kind') === 'banner' ? 'banner' : 'avatar';
   const ext = IMAGE_EXT[String(req.headers['content-type'] || '').toLowerCase()];
@@ -1260,11 +1311,13 @@ async function uploadImage(req, res, url, send) {
   const data = await readBody(req, Number(req.headers['content-length']));
   if (!data) return res.destroyed || send(400, { error: 'Загрузка прервалась' });
   if (!MAGIC[ext].test(data.subarray(0, 12).toString('latin1'))) return send(415, { error: 'Файл не похож на картинку' });
+  if (!q.userById.get(me.id)) return send(404, { error: 'Пользователь не найден' });
   const name = crypto.randomBytes(16).toString('hex') + '.' + ext;
   fs.writeFileSync(path.join(AVATARS_DIR, name), data);
   setImage(me.id, kind, name);
   pushProfile(me.id);
-  send(200, selfView(q.userById.get(me.id)));
+  if (target) auditLog(req, 'profile_image', me.id, { username: adminUser(me.id).username, kind });
+  send(200, target ? userCard(adminUser(me.id)) : selfView(q.userById.get(me.id)));
 }
 
 // Своя гифка с компьютера — сразу в избранное (?w=&h= — размер для превью)
@@ -1419,6 +1472,9 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   };
   if (url.pathname === '/health') return send(200, { ok: true });
+  if (await youtubeRelay.handle(req, res, url, send)) return;
+  if (serveWeb(req, res, url)) return;
+  try { if (await chatFeatures.raw(req, res, url, send)) return; } catch(e) { console.error(e); return send(500,{error:'Не удалось обработать стикер'}); }
   // Общая мелодия входящего звонка: файл кладёт админ в DATA_DIR/ringtone.mp3, отдаём только вошедшим
   if (url.pathname === '/api/ringtone' && req.method === 'GET') {
     if (!verify(bearer(req))) return send(401, { error: 'Нужно войти' });
@@ -1462,7 +1518,7 @@ const server = http.createServer(async (req, res) => {
     let body = {};
     if (req.method === 'POST') {
       // Верити принимает картинки, аудио и видео прямо в JSON — ему лимит побольше
-      const max = url.pathname.startsWith('/api/verity') ? 60e6 : 1e5;
+      const max = url.pathname.startsWith('/api/verity') ? 60e6 : url.pathname.startsWith('/api/apps/') ? 1_100_000 : url.pathname === '/api/support/screen/frame' ? 710000 : 1e5;
       const chunks = [];
       let n = 0;
       for await (const chunk of req) {
@@ -1547,7 +1603,7 @@ function onParty(ws, me, m) {
     if (newerState(msg.s, p.state)) p.state = msg.s;
     return partySend(room, { type: 'party', from: me.id, m: msg }, false, ws);
   }
-  if (msg.t === 'sync' || msg.t === 'add') partySend(room, { type: 'party', from: me.id, m: msg }, true, ws);
+  if (msg.t === 'sync' || msg.t === 'add' || msg.t === 'control') { msg.from=String(me.id); partySend(room, { type: 'party', from: me.id, m: msg }, true, ws); }
 }
 
 const wss = new WebSocketServer({ server, path: '/ws' });
@@ -1557,6 +1613,8 @@ wss.on('connection', (ws, req) => {
   if (!sockets.has(me.id)) sockets.set(me.id, new Set());
   sockets.get(me.id).add(ws);
   ws.uid = me.id;
+  ws.send(JSON.stringify({ type: 'me', user: selfView(me) }));
+  ws.send(JSON.stringify({ type: 'dcalls', calls: dcalls.snapshot(me.id).filter((c) => isFriend(me.id, c.peer)) }));
   q.seen.run(Date.now(), me.id);
   announce(me.id);
 
@@ -1566,12 +1624,25 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (raw) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    if (m.type === 'typing') {
+      const gid = Number(m.group) || 0, peer = Number(m.peer) || 0;
+      if (typeof m.active !== 'boolean' || (gid ? !isMember(gid, me.id) : !isFriend(me.id, peer))) return;
+      return typing.set(ws, typingTarget(me.id, peer, gid), m.active);
+    }
     // клиент давно не трогали (или снова трогают) — «в сети» сам становится «неактивен»
     if (m.type === 'afk') {
       ws.afk = !!m.afk;
       return announce(me.id);
     }
     if (typeof m.type === 'string' && m.type.startsWith('party')) return onParty(ws, me, m);
+    if (m.type === 'dcall_join' || m.type === 'dcall_leave') {
+      const peer = Number(m.peer);
+      if (!isFriend(me.id, peer)) return;
+      if (m.type === 'dcall_join') dcalls.join(ws, peer);
+      else dcalls.leave(ws);
+      return;
+    }
     // запущенные программы (null — показ игр выключен в настройках)
     if (m.type === 'procs') {
       ws.game = pickGame(m.procs);
@@ -1593,16 +1664,22 @@ wss.on('connection', (ws, req) => {
     }
     const to = Number(m.to);
     if (!['call_invite', 'call_accept', 'call_decline', 'call_end'].includes(m.type) || !isFriend(me.id, to)) return;
+    if (m.type === 'call_end') dcalls.leave(ws);
+    if (m.type === 'call_invite' && dcalls.users(me.id, to).includes(to)) {
+      return push(me.id, { type: 'call_accept', from: { id: to, username: q.userById.get(to).username } });
+    }
     push(to, { type: m.type, from: { id: me.id, username: me.username } });
     // остальные вкладки/устройства звонящего тоже должны убрать окно входящего звонка
     if (m.type !== 'call_invite') push(me.id, { type: m.type + '_self', peer: to });
   });
   ws.on('close', () => {
+    typing.leave(ws);
+    dcalls.leave(ws);
     setGcall(ws, 0);
     partyLeave(ws);
     const set = sockets.get(me.id);
     set?.delete(ws);
-    if (set && set.size === 0) sockets.delete(me.id);
+    if (set && set.size === 0) { sockets.delete(me.id); supportScreens.stop(me.id); }
     q.seen.run(Date.now(), me.id);
     announce(me.id); // закрылось «активное» окно — остальные могут быть неактивны
     announceGame(me.id);
@@ -1628,7 +1705,9 @@ const MAX_RINGTONE = 5 * 1024 * 1024;
 
 const qa = {
   users: db.prepare('SELECT id, username, display, avatar, created, seen, banned FROM users ORDER BY id DESC'),
-  user: db.prepare('SELECT id, username, display, avatar, banner, status, created, seen, banned, ban_reason, tokver FROM users WHERE id = ?'),
+  user: db.prepare(`SELECT ${cols('users')}, seen, banned, ban_reason, tokver, voice_muted FROM users WHERE id = ?`),
+  setUsername: db.prepare('UPDATE users SET username = ? WHERE id = ?'),
+  setVoiceMute: db.prepare('UPDATE users SET voice_muted = ? WHERE id = ?'),
   counts: db.prepare(`SELECT
     (SELECT COUNT(*) FROM friends WHERE (a = $id OR b = $id) AND status = 'accepted') AS friends,
     (SELECT COUNT(*) FROM friends WHERE (a = $id OR b = $id) AND status = 'pending') AS requests,
@@ -1704,6 +1783,7 @@ function deleteUser(u) {
     qa.delUserGifs.run(u.id);
     qa.delUserSounds.run(u.id);
     verity.drop(u.id);
+    apps.drop(u.id);
     qa.delUserRels.run(u.id, u.id);
     for (const g of groups) {
       q.delMember.run(g.id, u.id);
@@ -1771,6 +1851,48 @@ function ringtoneInfo() {
 const PASS_CHARS = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const tempPass = () => Array.from({ length: 12 }, () => PASS_CHARS[crypto.randomInt(PASS_CHARS.length)]).join('');
 
+const sourceIds = (muted) => [TrackSource.CAMERA, ...(muted ? [] : [TrackSource.MICROPHONE]), TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO];
+const managedRoom = (name) => /^(dm_\d+_\d+|grp_\d+)$/.test(name);
+async function liveCalls(uid) {
+  const rooms = (await lk.listRooms()).filter((r) => managedRoom(r.name));
+  const calls = await Promise.all(rooms.map(async (r) => {
+    try {
+      const participants = await lk.listParticipants(r.name);
+      return participants.some((p) => p.identity === String(uid)) ? { room: r.name, participants } : null;
+    } catch (e) { if (e.code === 'not_found') return null; throw e; }
+  }));
+  return calls.filter(Boolean);
+}
+async function applyVoiceMute(uid, muted) {
+  for (const c of await liveCalls(uid)) {
+    const p = c.participants.find((p) => p.identity === String(uid));
+    try {
+      await lk.updateParticipant(c.room, p.identity, { permission: {
+        canPublish: true, canSubscribe: true, canPublishData: true, canPublishSources: sourceIds(muted),
+      } });
+      if (muted) for (const t of p.tracks) if (t.source === TrackSource.MICROPHONE && !t.muted)
+        await lk.mutePublishedTrack(c.room, p.identity, t.sid, true);
+    } catch (e) { if (e.code !== 'not_found') throw e; }
+  }
+}
+// В self-hosted LiveKit старый JWT живёт до истечения TTL. Повторная проверка
+// возвращает ограничение и после подключения со старым токеном, включая старые клиенты.
+let voiceQueue = Promise.resolve();
+const voiceJob = (fn) => {
+  const job = voiceQueue.then(fn);
+  voiceQueue = job.catch(() => {});
+  return job;
+};
+let voiceSweep = false;
+setInterval(() => {
+  if (voiceSweep || !db.prepare('SELECT 1 FROM users WHERE voice_muted = 1 LIMIT 1').get()) return;
+  voiceSweep = true;
+  voiceJob(async () => {
+    for (const u of db.prepare('SELECT id FROM users WHERE voice_muted = 1').all()) await applyVoiceMute(u.id, true);
+  }).catch((e) => console.error('Не удалось применить голосовой mute:', e.message)).finally(() => { voiceSweep = false; });
+}, 5000).unref();
+const screenRequests = new Map();
+
 const adminRoutes = {
   'GET /api/stats': () => {
     const disk = fs.statfsSync(DATA_DIR);
@@ -1793,6 +1915,73 @@ const adminRoutes = {
       .slice(0, 200).map((u) => ({ ...u, online: online(u.id) }));
   },
   'GET /api/user': (_b, url) => userCard(adminUser(url.searchParams.get('id'))),
+  'POST /api/user/profile': (b, _url, req) => {
+    const u = adminUser(b.id);
+    const username = b.username === undefined ? u.username : String(b.username).trim();
+    if (!/^[\p{L}\d_.-]{2,32}$/u.test(username)) throw [400, 'Ник: 2–32 символа, буквы/цифры/_.-'];
+    const existing = q.userByName.get(username);
+    if (existing && existing.id !== u.id) throw [409, 'Этот ник уже занят'];
+    if (b.status !== undefined && !STATUSES.includes(b.status)) throw [400, 'Неизвестный статус'];
+    saveProfile(u, b);
+    qa.setUsername.run(username, u.id);
+    if (b.status !== undefined) q.setStatus.run(b.status, u.id);
+    announce(u.id);
+    pushProfile(u.id);
+    auditLog(req, 'profile', u.id, { username, previous_username: u.username,
+      fields: ['username', 'display', 'pronouns', 'bio', 'custom', 'bcolor', 'avatar', 'banner', 'status'].filter((k) => b[k] !== undefined) });
+    return userCard(adminUser(u.id));
+  },
+  'GET /api/user/calls': async (_b, url) => {
+    const u = adminUser(url.searchParams.get('id'));
+    return (await liveCalls(u.id)).map((c) => ({ room: c.room,
+      participants: c.participants.map((p) => ({ id: Number(p.identity), name: q.userById.get(Number(p.identity))?.username || p.name,
+        microphone: p.tracks.some((t) => t.source === TrackSource.MICROPHONE && !t.muted),
+        screen: p.tracks.some((t) => t.source === TrackSource.SCREEN_SHARE && !t.muted) })) }));
+  },
+  'POST /api/user/voice': (b, _url, req) => voiceJob(async () => {
+    const u = adminUser(b.id);
+    if (typeof b.muted !== 'boolean') throw [400, 'Укажите muted: true или false'];
+    qa.setVoiceMute.run(Number(b.muted), u.id);
+    pushProfile(u.id);
+    auditLog(req, b.muted ? 'voice_mute' : 'voice_unmute', u.id, { username: u.username });
+    let voice_warning = '';
+    try { await applyVoiceMute(u.id, b.muted); }
+    catch (e) {
+      console.error('Голосовая модерация:', e.message);
+      voice_warning = 'Настройка сохранена, но LiveKit не подтвердил изменение текущего звонка. Повторите действие, когда связь восстановится.';
+    }
+    return { ...userCard(adminUser(u.id)), voice_warning };
+  }),
+  'POST /api/user/screen': async (b, _url, req) => {
+    const u = adminUser(b.id);
+    if (!online(u.id)) throw [409, 'Пользователь не в сети'];
+    if (b.mode === 'support') {
+      const result = supportScreens.request(u.id);
+      auditLog(req, 'screen_request', u.id, { username: u.username, mode: 'support' });
+      return result;
+    }
+    if ((screenRequests.get(u.id) || 0) > Date.now()) throw [429, 'Запрос уже отправлен. Повторите через 30 секунд'];
+    const call = (await liveCalls(u.id)).find((c) => c.room === b.room);
+    if (!call) throw [409, 'Пользователь уже вышел из этого звонка'];
+    if ((screenRequests.get(u.id) || 0) > Date.now()) throw [429, 'Запрос уже отправлен. Повторите через 30 секунд'];
+    const expires = Date.now() + 30000;
+    screenRequests.set(u.id, expires);
+    setTimeout(() => { if (screenRequests.get(u.id) === expires) screenRequests.delete(u.id); }, 30000).unref();
+    push(u.id, { type: 'admin_screen_request', room: call.room, expires });
+    auditLog(req, 'screen_request', u.id, { username: u.username, room: call.room });
+    return { ok: true };
+  },
+  'GET /api/user/screen': (_b, url) => {
+    const u = adminUser(url.searchParams.get('id'));
+    return supportScreens.view(u.id, url.searchParams.get('request'), url.searchParams.get('since'));
+  },
+  'POST /api/user/screen/stop': (b) => {
+    const u = adminUser(b.id);
+    // A stale viewer cannot stop a newer request for this user.
+    supportScreens.view(u.id, String(b.request || ''), 0);
+    supportScreens.stop(u.id);
+    return { ok: true };
+  },
   // Новый пароль показываем один раз; старые сессии разлогиниваются
   'POST /api/user/reset': (b, _url, req) => {
     const u = adminUser(b.id);
@@ -1879,13 +2068,18 @@ const admin = http.createServer(async (req, res) => {
   if (url.pathname === '/' && req.method === 'GET') {
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
-      'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:",
+      'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src blob:",
     });
     return fs.createReadStream(ADMIN_HTML).on('error', () => res.destroy()).pipe(res);
   }
   const image = /^\/avatars\/([0-9a-f]{32}\.(png|jpg|webp|gif))$/.exec(url.pathname)?.[1];
   if (image && req.method === 'GET') return sendImage(res, AVATARS_DIR, image, send);
   if (!sameSecret(bearer(req), ADMIN_TOKEN)) return send(401, { error: 'Неверный токен админки' });
+  if (url.pathname === '/api/user/image' && req.method === 'POST') {
+    if (!['avatar', 'banner'].includes(url.searchParams.get('kind'))) return send(400, { error: 'Укажите kind: avatar или banner' });
+    try { return await uploadImage(req, res, url, send, adminUser(url.searchParams.get('id'))); }
+    catch (e) { return send(Array.isArray(e) ? e[0] : 500, { error: Array.isArray(e) ? e[1] : 'Не удалось загрузить картинку' }); }
+  }
   if (url.pathname === '/api/ringtone' && req.method === 'POST') return uploadRingtone(req, res, send);
   if (url.pathname === '/api/ringtone' && req.method === 'GET') {
     let st;

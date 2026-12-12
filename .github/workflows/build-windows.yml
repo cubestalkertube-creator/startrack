@@ -10,6 +10,17 @@ on:
 # отдельный job release дожидается обоих и публикует релиз. Кэш Rust и npm —
 # чтобы повторные сборки не компилировали зависимости заново.
 jobs:
+  checks:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: API and shared media tests
+        working-directory: ./server
+        run: npm ci && npm test
+
   linux:
     runs-on: ubuntu-22.04
     steps:
@@ -145,9 +156,9 @@ jobs:
           path: client/src-tauri/target/android/*.apk
 
   release:
-    needs: [linux, windows]
+    needs: [checks, linux, windows]
     # релиз выходит, даже если Linux-сборка упала (AppImage просто не попадёт в latest.json)
-    if: ${{ !cancelled() && needs.windows.result == 'success' }}
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.windows.result == 'success' }}
     runs-on: windows-latest
     permissions:
       contents: write
@@ -213,10 +224,18 @@ jobs:
           if (Test-Path $apk) { $files += $apk }
           if (Test-Path "$linuxDir/$appimage.sig") { $files += "$linuxDir/$appimage", "$linuxDir/$appimage.sig" }
 
+          function Invoke-StartrackGh([string[]]$GhArgs) {
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+              & gh @GhArgs
+              if ($LASTEXITCODE -eq 0) { return }
+              if ($attempt -eq 4) { throw "GitHub release operation failed after four attempts." }
+              Start-Sleep -Seconds (3 * $attempt)
+            }
+          }
           $rel = gh release view "v$ver" 2>&1
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "v$ver" $files --clobber
-            gh release edit "v$ver" --draft=false
+            Invoke-StartrackGh -GhArgs (@("release", "upload", "v$ver") + $files + @("--clobber"))
+            Invoke-StartrackGh -GhArgs @("release", "edit", "v$ver", "--draft=false")
           } else {
-            gh release create "v$ver" $files --title "Startrack $ver" --notes-file "$dir/release-notes.md"
+            Invoke-StartrackGh -GhArgs (@("release", "create", "v$ver") + $files + @("--title", "Startrack $ver", "--notes-file", "$dir/release-notes.md"))
           }
