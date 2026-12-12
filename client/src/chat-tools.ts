@@ -1,4 +1,4 @@
-type Message = { id:number; sender:number; text:string; kind?:string|null; file?:{name:string;type:string}|null; reply?:{id:number;sender?:number;name?:string;text:string;deleted?:boolean}|null; pinned?:boolean; edited?:number|null; channel?:string|null };
+type Message = { id:number; sender:number; text:string; kind?:string|null; pinned_at?:number|null; file?:{name:string;type:string}|null; reply?:{id:number;sender?:number;name?:string;text:string;deleted?:boolean}|null; pinned?:boolean; edited?:number|null; channel?:string|null };
 type Conv = {key:string;to:Record<string,number|string>;name:string};
 export type ExtraMenuItem = { id: string; label: string; danger?: boolean; onClick: () => void };
 type Options = {
@@ -31,10 +31,13 @@ export function replyMarkup(m:Message) {
   return r ? `<button type="button" class="msg-quote" data-reply-target="${r.id}" title="Перейти к сообщению">↳ <b>${O.esc(r.deleted ? '' : r.sender ? O.name(r.sender) || r.name || '' : r.name || '')}</b><span>${O.esc(r.text.slice(0,180))}</span></button>` : '';
 }
 const RECEIPT_SVG = '<svg class="msg-check" width="16" height="12" viewBox="0 0 18 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 6.5L5 10L11.5 2.5"/><path class="c2" d="M8.6 8.8L9.8 10L16.3 2.5"/></svg>';
-export function messageTools(m:Message) {
+export function messageTools(m:Message, opts?: { canDel?: boolean; canPin?: boolean }) {
   const extra = O.extraTools ? O.extraTools(m) : '';
-  const del = m.sender===O.me() ? `<button type="button" class="msg-del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех" aria-label="Удалить у всех">${O.icon('trash',18)}</button>` : '';
-  return `<div class="msg-tools">${extra}<button type="button" data-msg-action="reply" title="Ответить" aria-label="Ответить">${O.icon('reply',18)}</button><button type="button" data-msg-action="menu" title="Действия с сообщением" aria-label="Действия с сообщением">${O.icon('more',18)}</button>${del}</div>`;
+  const canDel = opts?.canDel ?? (m.sender === O.me());
+  const canPin = opts?.canPin ?? false;
+  const pin = canPin ? `<button type="button" class="msg-pin ${m.pinned_at ? 'on' : ''}" data-act="pinmsg" data-id="${m.id}" title="${m.pinned_at ? 'Открепить сообщение' : 'Закрепить сообщение'}" aria-label="${m.pinned_at ? 'Открепить сообщение' : 'Закрепить сообщение'}">${O.icon('pin',18)}</button>` : '';
+  const del = canDel ? `<button type="button" class="msg-del" data-act="delmsg" data-id="${m.id}" title="Удалить у всех" aria-label="Удалить у всех">${O.icon('trash',18)}</button>` : '';
+  return `<div class="msg-tools">${extra}<button type="button" data-msg-action="reply" title="Ответить" aria-label="Ответить">${O.icon('reply',18)}</button>${pin}<button type="button" data-msg-action="menu" title="Действия с сообщением" aria-label="Действия с сообщением">${O.icon('more',18)}</button>${del}</div>`;
 }
 export function receiptMarkup(m:Message) {
   return m.sender===O.me() ? `<span class="msg-receipt" data-read-id="${m.id}" aria-label="Отправлено" title="Отправлено">${RECEIPT_SVG}</span>` : '';
@@ -92,12 +95,17 @@ function menu(m:Message,x:number,y:number) {
   const selected=window.getSelection()?.toString() || '';
   const extras = O.extraMenuItems ? O.extraMenuItems(m) : [];
   const extrasHtml = extras.map((it) => `<button data-mx="${O.esc(it.id)}"${it.danger ? ' class="danger"' : ''} role="menuitem">${O.esc(it.label)}</button>`).join('');
-  el.innerHTML=`<button data-m="reply" role="menuitem">${O.icon('reply',16)} Ответить</button>${extrasHtml}<button data-m="copy" role="menuitem">Копировать ${selected?'выделенное':'текст'}</button><button data-m="select" role="menuitem">Выделить сообщение</button>${m.sender===O.me()?`<button data-act="delmsg" data-id="${m.id}" class="danger" role="menuitem">Удалить у всех</button>`:''}`;
+  el.innerHTML=`<button data-m="reply" role="menuitem">${O.icon('reply',16)} Ответить</button><button data-m="pin" role="menuitem">${O.icon('pin',16)} ${m.pinned_at?'Открепить':'Закрепить'}</button>${extrasHtml}<button data-m="copy" role="menuitem">Копировать ${selected?'выделенное':'текст'}</button><button data-m="select" role="menuitem">Выделить сообщение</button><button data-act="delmsg" data-id="${m.id}" class="danger" role="menuitem" hidden>Удалить у всех</button>`;
+  const hasDel = !!document.querySelector(`[data-mid="${m.id}"] [data-act="delmsg"]`);
+  if(hasDel) el.querySelector<HTMLElement>('[data-act="delmsg"]')!.hidden=false;
+  const hasPin = !!document.querySelector(`[data-mid="${m.id}"] [data-act="pinmsg"]`);
+  if(!hasPin) el.querySelector<HTMLElement>('[data-m="pin"]')!.hidden=true;
   document.body.append(el);el.style.left=Math.max(8,Math.min(x,innerWidth-el.offsetWidth-8))+'px';el.style.top=Math.max(8,Math.min(y,innerHeight-el.offsetHeight-8))+'px';
   el.onclick=async e=>{
     const b=(e.target as HTMLElement).closest<HTMLElement>('button');if(!b) return;
     if(b.dataset.mx) { const found = extras.find((it) => it.id === b.dataset.mx); el.remove(); found?.onClick(); return; }
     if(b.dataset.act) document.querySelector<HTMLElement>(`[data-mid="${m.id}"] [data-act="delmsg"]`)?.click();
+    if(b.dataset.m==='pin') document.querySelector<HTMLElement>(`[data-mid="${m.id}"] [data-act="pinmsg"]`)?.click();
     if(b.dataset.m==='reply') chooseReply(m);
     if(b.dataset.m==='copy') {try {await navigator.clipboard.writeText(selected||m.text||m.file?.name||'');}catch{O.toast('Не удалось скопировать текст');}}
     if(b.dataset.m==='select') {const row=document.querySelector(`[data-mid="${m.id}"]`);if(row){const range=document.createRange();range.selectNodeContents(row);const sel=getSelection();sel?.removeAllRanges();sel?.addRange(range);}}
