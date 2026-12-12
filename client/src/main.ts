@@ -20,6 +20,15 @@ import { audioPlayer, bindAudio, initMedia } from './media';
 import { createSupportScreen } from './support-screen';
 import { initChatTools, resetChatTools, stopComposerTools, replyId, clearReply, replyMarkup, messageTools, receiptMarkup, bindComposerTools, bindMessageTools, observeMessages, loadReads, readEvent } from './chat-tools';
 import { applyAudioGain, disconnectAudioGain } from './voice-gain';
+import { renderMarkdown, bindMarkdownInteractions } from './markdown';
+import { initQuickSwitcher, type QuickSwitcherApi, type QuickSwitcherItem } from './quick-switcher';
+import { initChatUx, type ChatUxApi } from './chat-ux';
+import { initReactions, type ReactionsApi, type Reaction } from './reactions';
+import { initMsgEditPin, type MsgEditPinApi, type ForwardTarget } from './msg-edit-pin';
+import { initSearch, type SearchApi } from './search';
+import { initServers, type ServersController, type Server, type ServerChannel } from './servers';
+import { initThreadsPolls, type ThreadsPollsApi, type Poll } from './threads-polls';
+import { initCallExtras, type CallExtrasApi } from './call-extras';
 
 // offline — так другие видят «невидимку»
 type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
@@ -42,8 +51,10 @@ type FavGif = { hash: string; w: number | null; h: number | null };
 // grp — сообщение группы; kind — системное («X добавил(а) Y»); sname — ник автора (в группе)
 type Msg = {
   id: number; sender: number; recipient: number; text: string; created: number; file?: Att | null;
-  grp?: number; kind?: 'create' | 'add' | 'leave' | 'kick' | 'rename' | 'call' | null; sname?: string;
+  grp?: number; channel?: string | null; kind?: 'create' | 'add' | 'leave' | 'kick' | 'rename' | 'call' | null; sname?: string;
   reply?: { id:number; sender?:number; name?:string; text:string; deleted?:boolean } | null;
+  edited?: number | null; pinned?: boolean; reactions?: Reaction[];
+  threadCount?: number; threadId?: string; poll?: Poll | null;
 };
 // групповой чат: call — кто сейчас в звонке группы
 type Group = { id: number; name: string; owner: number; members: User[]; call: number[] };
@@ -192,7 +203,8 @@ const S = {
   groups: [] as Group[],
   peer: null as User | null, // открытая личная беседа
   gid: 0, // открытая группа
-  msgs: new Map<string, Msg[]>(), // ключ беседы ('u5' / 'g3') -> сообщения
+  channelId: '' as string, // открытый текстовый канал сервера
+  msgs: new Map<string, Msg[]>(), // ключ беседы ('u5' / 'g3' / 'c<id>') -> сообщения
   unread: new Map<string, number>(), // ключ беседы -> сколько непрочитанных
   activity: new Map<string, number>(),
   ws: null as WebSocket | null,
@@ -266,6 +278,15 @@ const ICON = {
   shield: 'M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z',
   lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
   palette: 'M12 2C6.49 2 2 6.49 2 12c0 4.41 3.59 8 8 8 .55 0 1-.45 1-1 0-.24-.09-.46-.24-.63-.16-.17-.26-.41-.26-.67 0-.55.45-1 1-1h1.5c4.14 0 7.5-3.36 7.5-7.5C20.5 5.51 16.69 2 12 2zm-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 8 6.5 8 8 8.67 8 9.5 7.33 11 6.5 11zm3-4C8.67 7 8 6.33 8 5.5S8.67 4 9.5 4s1.5.67 1.5 1.5S10.33 7 9.5 7zm5 0c-.83 0-1.5-.67-1.5-1.5S13.67 4 14.5 4s1.5.67 1.5 1.5S15.33 7 14.5 7zm3 4c-.83 0-1.5-.67-1.5-1.5S16.67 8 17.5 8s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z',
+  pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z',
+  thread: 'M21 6h-2v9H6v2c0 .55.45 1 1 1h11l4 4V7c0-.55-.45-1-1-1zm-4 6V3c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v14l4-4h10c.55 0 1-.45 1-1z',
+  inbox: 'M19 3H4.99c-1.11 0-1.98.89-1.98 2L3 19c0 1.1.88 2 1.99 2H19c1.1 0 2-.9 2-2V5c0-1.11-.9-2-2-2zm0 12h-4c0 1.66-1.35 3-3 3s-3-1.34-3-3H4.99V5H19v10z',
+  poll: 'M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z',
+  camera: 'M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z',
+  cameraOff: 'M21 6.5l-4 4V7c0-.55-.45-1-1-1H9.82L21 17.18V6.5zM3.27 2L2 3.27 4.73 6H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.21 0 .39-.08.54-.18L19.73 21 21 19.73 3.27 2z',
+  bellOff: 'M20 18.69L7.84 6.14 5.27 3.49 4 4.76l2.8 2.8v.01c-.52.99-.8 2.16-.8 3.42v5l-2 2v1h13.73l2 2L21 19.72l-1-1.03zM12 22c1.11 0 2-.89 2-2h-4c0 1.11.89 2 2 2zm6-7.32V11c0-3.08-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68c-.15.03-.29.08-.42.12-.1.03-.2.07-.3.11h-.01c-.01 0-.01 0-.02.01-.23.09-.46.2-.68.31 0 0-.01 0-.01.01L18 14.68z',
+  ptt: 'M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm-1 1.93c-3.94-.49-7-3.85-7-7.93h2c0 3.31 2.69 6 6 6s6-2.69 6-6h2c0 4.08-3.06 7.44-7 7.93V19h4v2H8v-2h4v-3.07z',
+  ban: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-4.42 3.58-8 8-8 1.85 0 3.55.63 4.9 1.69L5.69 16.9C4.63 15.55 4 13.85 4 12zm8 8c-1.85 0-3.55-.63-4.9-1.69L18.31 7.1C19.37 8.45 20 10.15 20 12c0 4.42-3.58 8-8 8z',
 };
 const ic = (n: keyof typeof ICON, s = 20) =>
   `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
@@ -291,11 +312,12 @@ const bannerStyle = (u: User) =>
   u.banner ? `background:${u.bcolor || avColor(u.id)} url('${esc(imgUrl(u.banner))}') center/cover` : `background:${u.bcolor || avColor(u.id)}`;
 const friend = (id: number) => S.friends.friends.find((f) => f.id === id);
 const group = (id: number) => S.groups.find((g) => g.id === id);
-// Кого знаем по id: себя, друзей, участников групп, заявки в друзья
+// Кого знаем по id: себя, друзей, участников групп, заявки в друзья, участников серверов
 function userById(id: number): User | undefined {
   if (id === S.me?.id) return S.me;
   return friend(id) ?? S.groups.flatMap((g) => g.members).find((u) => u.id === id)
-    ?? [...S.friends.incoming, ...S.friends.outgoing].find((u) => u.id === id);
+    ?? [...S.friends.incoming, ...S.friends.outgoing].find((u) => u.id === id)
+    ?? (srv?.getServers().flatMap((s) => s.members || []).find((m) => (m.id ?? m.userId) === id) as User | undefined);
 }
 // без названия группа зовётся по именам участников, как в Discord
 const gname = (g: Group) =>
@@ -303,15 +325,37 @@ const gname = (g: Group) =>
 const gavatar = (g: Group, size: number) =>
   `<span class="av grp" style="--s:${size}px;--c:${avColor(g.id + 3)}">${ic('friends', Math.round(size * 0.6))}</span>`;
 
+// Модули новых фич (инициализируются в start(), очищаются в logout())
+let srv: ServersController | null = null;
+let reactions: ReactionsApi | null = null;
+let msgEditPin: MsgEditPinApi | null = null;
+let search: SearchApi | null = null;
+let tp: ThreadsPollsApi | null = null;
+let chatUx: ChatUxApi | null = null;
+let quickSwitcher: QuickSwitcherApi | null = null;
+let callExtras: CallExtrasApi | null = null;
+let detachJump: (() => void) | null = null;
+let detachAc: (() => void) | null = null;
+let detachRx: (() => void) | null = null;
+let bookmarkedIds = new Set<string>();
+
 // Открытая беседа: ключ для S.msgs/S.unread, адресат для запросов и имя для подсказок
 function conv() {
-  if (S.peer) return { key: 'u' + S.peer.id, to: { peer: S.peer.id } as Record<string, number>, name: '@' + uname(S.peer) };
+  if (S.channelId) {
+    const ch = srv?.getActiveChannel();
+    return {
+      key: 'c' + S.channelId,
+      to: { channel: S.channelId } as Record<string, number | string>,
+      name: '#' + (ch?.name || 'канал'),
+    };
+  }
+  if (S.peer) return { key: 'u' + S.peer.id, to: { peer: S.peer.id } as Record<string, number | string>, name: '@' + uname(S.peer) };
   const g = S.gid ? group(S.gid) : undefined;
-  if (g) return { key: 'g' + g.id, to: { group: g.id } as Record<string, number>, name: gname(g) };
+  if (g) return { key: 'g' + g.id, to: { group: g.id } as Record<string, number | string>, name: gname(g) };
   return null;
 }
 const convKey = () => conv()?.key ?? '';
-const msgKey = (m: Msg) => m.grp ? 'g' + m.grp : 'u' + (m.sender === S.me!.id ? m.recipient : m.sender);
+const msgKey = (m: Msg) => m.channel ? 'c' + m.channel : m.grp ? 'g' + m.grp : 'u' + (m.sender === S.me!.id ? m.recipient : m.sender);
 
 // onClick — уведомление можно нажать (например, «показать скачанный файл в папке»)
 let toastTimer = 0;
@@ -345,6 +389,18 @@ async function api(path: string, body?: unknown, timeoutMs = 15000, retries = 0)
       ? `Сервер не ответил за ${timeoutMs / 1000} секунд.`
       : `Не удалось связаться с сервером (${(err as Error).message}).`);
   }
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && S.me) logout();
+  if (!r.ok) throw Object.assign(new Error(data.error || 'Ошибка сервера: HTTP ' + r.status), { status: r.status });
+  return data;
+}
+
+async function apiDelete(path: string, timeoutMs = 15000): Promise<any> {
+  const r = await fetch(S.server + path, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer ' + S.token },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && S.me) logout();
   if (!r.ok) throw Object.assign(new Error(data.error || 'Ошибка сервера: HTTP ' + r.status), { status: r.status });
@@ -454,10 +510,23 @@ function logout() {
   S.me = null;
   S.peer = null;
   S.gid = 0;
+  S.channelId = '';
   S.groups = [];
   S.msgs.clear();
   S.unread.clear();
   S.activity.clear();
+  bookmarkedIds.clear();
+  detachJump?.(); detachJump = null;
+  detachAc?.(); detachAc = null;
+  detachRx?.(); detachRx = null;
+  srv?.reset(); srv = null;
+  msgEditPin?.closeAll(); msgEditPin = null;
+  search?.destroy(); search = null;
+  tp?.destroy(); tp = null;
+  quickSwitcher?.destroy(); quickSwitcher = null;
+  chatUx?.closePopovers(); chatUx = null;
+  callExtras?.destroy(); callExtras = null;
+  reactions = null;
   resetChatTools();
   directCalls.clear();
   resetVerity();
@@ -476,13 +545,16 @@ function start(me: User) {
     <div class="app">
       <nav class="rail" id="rail"></nav>
       <aside class="side">
-        <div class="side-top"><input id="find" placeholder="Найти беседу" spellcheck="false"></div>
-        <div class="side-list">
-          <div class="nav-item" id="navfr" data-act="home">${ic('friends', 24)}<span>Друзья</span><span class="pill" id="reqn" hidden></span></div>
-          <div class="nav-item" data-act="apps">${ic('code', 24)}<span>Мои приложения</span></div>
-          <div class="dm-head"><span>Личные сообщения</span><button class="ibtn sm" data-act="gnew" title="Создать группу">${ic('plus', 16)}</button></div>
-          <div id="flist"></div>
+        <div id="side-home">
+          <div class="side-top"><input id="find" placeholder="Найти беседу" spellcheck="false"></div>
+          <div class="side-list">
+            <div class="nav-item" id="navfr" data-act="home">${ic('friends', 24)}<span>Друзья</span><span class="pill" id="reqn" hidden></span></div>
+            <div class="nav-item" data-act="apps">${ic('code', 24)}<span>Мои приложения</span></div>
+            <div class="dm-head"><span>Личные сообщения</span><button class="ibtn sm" data-act="gnew" title="Создать группу">${ic('plus', 16)}</button></div>
+            <div id="flist"></div>
+          </div>
         </div>
+        <div id="side-server" hidden></div>
       </aside>
       <div class="dock"><div id="partybar" hidden></div><div id="voicebar" hidden></div><div class="userbar" id="userbar"></div></div>
       <main class="main">
@@ -515,16 +587,80 @@ function start(me: User) {
     if (c && e.dataTransfer?.files.length) stageFiles(e.dataTransfer.files);
   };
   initMedia({ esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast });
-  initChatTools({ api, me:()=>S.me!.id, conv, messages:()=>S.msgs.get(convKey()) || [],
-    name:(id)=>{const u=userById(id);return u?uname(u):'Пользователь '+id;}, esc, icon:(n,s)=>ic(n as keyof typeof ICON,s), toast,
-    server:()=>S.server, token:()=>S.token, upload:uploadFile,
-    onRead:(key)=>{S.unread.delete(key);renderFriends();} });
-  initApps({ api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast, share: (command) => {
-    if (verityOpen() || !conv()) return false;
-    const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
-    if (!ta) return false;
-    insertText(ta, command); return true;
-  } });
+  initChatTools({
+    api, me: () => S.me!.id, conv, messages: () => S.msgs.get(convKey()) || [],
+    name: (id) => { const u = userById(id); return u ? uname(u) : 'Пользователь ' + id; }, esc, icon: (n, s) => ic(n as keyof typeof ICON, s), toast,
+    server: () => S.server, token: () => S.token, upload: uploadFile,
+    onRead: (key) => { S.unread.delete(key); renderFriends(); },
+    extraTools: (m) => reactions ? reactions.renderQuickReactBar(String(m.id)) : '',
+    extraMenuItems: (m) => {
+      const items: { id: string; label: string; danger?: boolean; onClick: () => void }[] = [];
+      if (reactions) {
+        items.push({
+          id: 'react',
+          label: 'Добавить реакцию',
+          onClick: () => {
+            const row = document.querySelector<HTMLElement>(`[data-mid="${m.id}"]`);
+            if (row) openEmojiPicker(row, (emoji) => { void reactions?.toggleReaction(String(m.id), emoji); });
+          },
+        });
+      }
+      if (msgEditPin && m.sender === S.me?.id && !m.kind) {
+        items.push({
+          id: 'edit',
+          label: 'Редактировать',
+          onClick: () => {
+            const row = document.querySelector<HTMLElement>(`[data-mid="${m.id}"]`);
+            if (row) msgEditPin?.startEdit(String(m.id), m.text || '', row);
+          },
+        });
+      }
+      if (msgEditPin && !m.kind) {
+        items.push({
+          id: 'pin',
+          label: m.pinned ? 'Открепить' : 'Закрепить',
+          onClick: () => { void msgEditPin?.togglePin(String(m.id), !m.pinned); },
+        });
+      }
+      if (tp && !m.kind && (S.gid || S.channelId)) {
+        items.push({
+          id: 'thread',
+          label: 'Открыть ветку',
+          onClick: () => { void tp?.openThread({ messageId: String(m.id) }); },
+        });
+      }
+      if (msgEditPin && !m.kind) {
+        items.push({
+          id: 'forward',
+          label: 'Переслать',
+          onClick: () => msgEditPin?.openForwardModal(String(m.id)),
+        });
+        const isSaved = bookmarkedIds.has(String(m.id));
+        items.push({
+          id: 'bookmark',
+          label: isSaved ? 'Убрать из закладок' : 'В закладки',
+          onClick: () => {
+            void msgEditPin?.toggleBookmark(String(m.id), !isSaved).then((saved) => {
+              if (saved) bookmarkedIds.add(String(m.id));
+              else bookmarkedIds.delete(String(m.id));
+            });
+          },
+        });
+      }
+      return items;
+    },
+  });
+  initApps({
+    api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast,
+    server: () => S.server, token: () => S.token,
+    share: (command) => {
+      if (verityOpen() || !conv()) return false;
+      const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
+      if (!ta) return false;
+      insertText(ta, command); return true;
+    },
+  });
+  initFeatureModules();
   initVerity({
     api, toast, esc, ic, emojify, linkify, stamp, back: BACK,
     me: () => ({ name: uname(S.me!), avatar: (size) => avatar(S.me!, size) }),
@@ -547,6 +683,458 @@ function start(me: User) {
   connectWs();
   syncServerRingtone();
   loadGifs();
+  srv?.loadServers().catch(() => {});
+  chatUx?.loadConvSettings().catch(() => {});
+  chatUx?.loadNotes().catch(() => {});
+  chatUx?.loadBlocked().catch(() => {});
+}
+
+// ---------- инициализация 8 новых модулей ----------
+const userNameOf = (id: string | number) => {
+  const u = userById(Number(id));
+  return u ? uname(u) : 'Пользователь ' + id;
+};
+const userAvatarUrlOf = (id: string | number) => {
+  const u = userById(Number(id));
+  return u?.avatar ? imgUrl(u.avatar) : null;
+};
+
+function currentConvTarget(): { peer?: number; group?: number; channel?: string } | null {
+  if (S.channelId) return { channel: S.channelId };
+  if (S.gid) return { group: S.gid };
+  if (S.peer) return { peer: S.peer.id };
+  return null;
+}
+
+function findMsgById(msgId: string | number): { key: string; msg: Msg } | null {
+  const target = Number(msgId);
+  for (const [key, list] of S.msgs) {
+    const found = list.find((m) => m.id === target || String(m.id) === String(msgId));
+    if (found) return { key, msg: found };
+  }
+  return null;
+}
+
+function jumpToMessage(msgId: string, targetConvKey?: string) {
+  const scrollAndFlash = () => {
+    const el = document.querySelector<HTMLElement>(`#msgs [data-mid="${msgId}"]`);
+    if (el) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.animate([{ background: 'rgba(88, 101, 242, 0.35)' }, { background: 'transparent' }], { duration: 1400 });
+      return true;
+    }
+    return false;
+  };
+  if (targetConvKey && targetConvKey !== convKey()) {
+    if (targetConvKey.startsWith('u')) {
+      const u = friend(Number(targetConvKey.slice(1)));
+      if (u) void openChat(u).then(() => setTimeout(scrollAndFlash, 150));
+      return;
+    }
+    if (targetConvKey.startsWith('g')) {
+      const g = group(Number(targetConvKey.slice(1)));
+      if (g) void openGroup(g.id).then(() => setTimeout(scrollAndFlash, 150));
+      return;
+    }
+    if (targetConvKey.startsWith('c')) {
+      const cid = targetConvKey.slice(1);
+      for (const s of srv?.getServers() || []) {
+        const ch = s.channels.find((c) => c.id === cid);
+        if (ch) {
+          void srv?.selectServer(s.id, ch.id).then(() => setTimeout(scrollAndFlash, 200));
+          return;
+        }
+      }
+    }
+  }
+  if (!scrollAndFlash()) toast('Сообщение выше в истории или не найдено');
+}
+
+function normalizeChannelMsg(raw: any, channelId: string): Msg {
+  return {
+    id: Number(raw.id),
+    sender: Number(raw.sender),
+    recipient: 0,
+    channel: String(raw.channel ?? raw.channelId ?? channelId),
+    text: String(raw.text ?? ''),
+    created: Number(raw.created ?? Date.now()),
+    file: raw.file ?? null,
+    kind: raw.kind ?? null,
+    sname: raw.sname ?? raw.senderName ?? undefined,
+    reply: raw.reply ?? null,
+    edited: raw.edited ?? null,
+    pinned: !!raw.pinned,
+    reactions: Array.isArray(raw.reactions) ? raw.reactions : undefined,
+    threadCount: typeof raw.threadCount === 'number' ? raw.threadCount : undefined,
+    threadId: raw.threadId ? String(raw.threadId) : undefined,
+    poll: raw.poll ?? null,
+  };
+}
+
+function initFeatureModules() {
+  srv = initServers({
+    server: () => S.server,
+    token: () => S.token,
+    me: () => S.me,
+    toast,
+    avatarUrl: imgUrl,
+    onOpenHome: () => {
+      S.channelId = '';
+      renderSidebar();
+      goHome();
+    },
+    onOpenServer: () => {
+      S.peer = null;
+      S.gid = 0;
+      renderSidebar();
+      renderRail();
+    },
+    onSelectChannel: (server, channel) => {
+      void openChannel(server, channel);
+    },
+    onJoinVoiceChannel: (server, channel) => {
+      void startVoiceChannelCall(server, channel);
+    },
+    onLeaveVoiceChannel: () => {
+      if (C.channelId) hangup(true);
+    },
+    onOpenUserProfile: (uid, anchor) => {
+      if (uid === S.me?.id) openSelfPop(anchor);
+      else openUserPop(uid, anchor);
+    },
+    onChannelMessage: (channelId, raw) => {
+      const m = normalizeChannelMsg(raw, channelId);
+      const key = 'c' + channelId;
+      S.activity.set(key, Math.max(S.activity.get(key) || 0, m.id));
+      if (S.msgs.has(key) && !S.msgs.get(key)!.some((x) => x.id === m.id)) {
+        S.msgs.get(key)!.push(m);
+      }
+      if (convKey() === key) {
+        renderMessages();
+        srv?.markChannelRead(channelId);
+      } else if (m.sender !== S.me?.id && S.me?.status !== 'dnd') {
+        const setting = chatUx?.getConvSetting(key);
+        if (!setting?.muted) sfx('message');
+      }
+      renderRail();
+      if (srv?.isInServer()) renderSidebar();
+    },
+    onUnauthorized: () => logout(),
+    onStateChange: () => {
+      renderRail();
+      renderSidebar();
+      if (srv?.isInServer()) {
+        renderTop();
+        renderProfile();
+      }
+    },
+    activeVoiceChannelId: () => C.channelId || null,
+    speakingUserIds: () => {
+      const set = new Set<number>();
+      if (C.room) {
+        if (C.room.localParticipant.isSpeaking && S.me) set.add(S.me.id);
+        for (const p of C.room.remoteParticipants.values()) {
+          if (p.isSpeaking) set.add(Number(p.identity));
+        }
+      }
+      return set;
+    },
+  });
+
+  reactions = initReactions({
+    api,
+    me: () => S.me!.id,
+    getUserName: userNameOf,
+    toast,
+    openEmojiPicker: (anchor, onPick) => openEmojiPicker(anchor, onPick),
+    onReactionsChange: (msgId, rx) => {
+      const found = findMsgById(msgId);
+      if (found) found.msg.reactions = rx;
+    },
+  });
+
+  msgEditPin = initMsgEditPin({
+    api,
+    apiDelete,
+    server: () => S.server,
+    token: () => S.token,
+    me: () => S.me!.id,
+    getMessages: () => S.msgs.get(convKey()) || [],
+    getForwardTargets: (): ForwardTarget[] => {
+      const out: ForwardTarget[] = [];
+      for (const u of S.friends.friends) {
+        out.push({ type: 'dm', id: u.id, name: uname(u), subtitle: '@' + u.username, avatarUrl: u.avatar ? imgUrl(u.avatar) : null });
+      }
+      for (const g of S.groups) {
+        out.push({ type: 'group', id: g.id, name: gname(g), subtitle: `${g.members.length} уч.` });
+      }
+      for (const s of srv?.getServers() || []) {
+        for (const ch of s.channels) {
+          if (ch.type === 'text') out.push({ type: 'channel', id: ch.id, name: '#' + ch.name, subtitle: s.name });
+        }
+      }
+      return out;
+    },
+    getUserName: userNameOf,
+    getUserAvatar: userAvatarUrlOf,
+    renderText: (text) => renderMarkdown(text, markdownOpts()),
+    jumpToMessage: (msgId) => jumpToMessage(msgId),
+    toast,
+    onEdited: (msgId, text, edited) => {
+      const found = findMsgById(msgId);
+      if (found) {
+        found.msg.text = text;
+        found.msg.edited = edited;
+        if (found.key === convKey()) renderMessages();
+      }
+    },
+    onPinChange: (msgId, pinned) => {
+      const found = findMsgById(msgId);
+      if (found) found.msg.pinned = pinned;
+    },
+    onBookmarkChange: (msgId, saved) => {
+      if (saved) bookmarkedIds.add(msgId);
+      else bookmarkedIds.delete(msgId);
+    },
+  });
+
+  search = initSearch({
+    api,
+    getTarget: currentConvTarget,
+    getUserName: userNameOf,
+    getUserAvatar: userAvatarUrlOf,
+    resolveUserId: (username) => {
+      const lower = username.toLowerCase();
+      if (S.me && (S.me.username.toLowerCase() === lower || uname(S.me).toLowerCase() === lower)) return S.me.id;
+      const all: User[] = [
+        ...S.friends.friends,
+        ...S.groups.flatMap((g) => g.members),
+        ...((srv?.getServers().flatMap((s) => s.members || []) || []) as User[]),
+      ];
+      const u = all.find((x) => x.username.toLowerCase() === lower || uname(x).toLowerCase() === lower);
+      return u ? u.id : null;
+    },
+    jumpToMessage: (msgId) => jumpToMessage(msgId),
+    toast,
+  });
+
+  tp = initThreadsPolls({
+    api,
+    me: () => S.me!.id,
+    name: userNameOf,
+    avatar: (id, size = 32) => avatar(userById(Number(id)) ?? { id: Number(id), username: '?' }, size),
+    esc,
+    formatText: (text) => renderMarkdown(text, markdownOpts()),
+    toast,
+    getMessage: (msgId) => {
+      const found = findMsgById(msgId);
+      if (!found) return null;
+      const m = found.msg;
+      return { id: m.id, sender: m.sender, text: m.text, created: m.created, sname: m.sname, group: m.grp, channel: m.channel ?? undefined };
+    },
+    onThreadUpdate: (thread) => {
+      const found = findMsgById(thread.messageId);
+      if (found) {
+        found.msg.threadId = thread.id;
+        found.msg.threadCount = thread.messageCount ?? thread.count ?? found.msg.threadCount ?? 1;
+        if (found.key === convKey()) renderMessages();
+      }
+    },
+    onPollUpdate: (poll) => {
+      if (poll.messageId) {
+        const found = findMsgById(poll.messageId);
+        if (found) {
+          found.msg.poll = poll;
+          return;
+        }
+      }
+      for (const list of S.msgs.values()) {
+        for (const m of list) {
+          if (m.poll?.id === poll.id) m.poll = poll;
+        }
+      }
+    },
+    onRerender: () => renderMessages(),
+  });
+
+  chatUx = initChatUx({
+    api,
+    server: () => S.server,
+    token: () => S.token,
+    del: apiDelete,
+    esc,
+    toast,
+    getMentions: () => {
+      const seen = new Set<number>();
+      const list: { id: number | string; username: string; displayName?: string; avatar?: string }[] = [];
+      const add = (u: User) => {
+        if (seen.has(u.id)) return;
+        seen.add(u.id);
+        list.push({ id: u.id, username: u.username, displayName: u.display, avatar: u.avatar ? imgUrl(u.avatar) : undefined });
+      };
+      if (S.channelId && srv?.getActiveServer()?.members) {
+        for (const m of srv.getActiveServer()!.members!) add(m as User);
+      } else if (S.gid) {
+        for (const m of group(S.gid)?.members || []) add(m);
+      } else if (S.peer) {
+        add(S.peer);
+      }
+      for (const f of S.friends.friends) add(f);
+      return list;
+    },
+    getChannels: () => {
+      const out: { id: string; name: string; serverName?: string; type?: 'text' | 'voice' }[] = [];
+      const active = srv?.getActiveServer();
+      const serversList = active ? [active] : (srv?.getServers() || []);
+      for (const s of serversList) {
+        for (const ch of s.channels) {
+          out.push({ id: ch.id, name: ch.name, serverName: s.name, type: ch.type });
+        }
+      }
+      return out;
+    },
+    getUnreadMentions: () => {
+      if (!S.me) return [];
+      const meLower = S.me.username.toLowerCase();
+      const out: { id: number; convKey: string; convName: string; senderName: string; text: string; created?: number; unread?: boolean }[] = [];
+      for (const [key, list] of S.msgs) {
+        for (const m of list) {
+          if (m.sender === S.me.id || !m.text) continue;
+          const lower = m.text.toLowerCase();
+          if (lower.includes('@' + meLower) || lower.includes('@everyone') || lower.includes('@here')) {
+            const cName = key.startsWith('u') ? '@' + userNameOf(key.slice(1))
+              : key.startsWith('g') ? (group(Number(key.slice(1))) ? gname(group(Number(key.slice(1)))!) : 'Группа')
+              : '#' + (srv?.getServers().flatMap((s) => s.channels).find((c) => c.id === key.slice(1))?.name || 'канал');
+            out.push({
+              id: m.id, convKey: key, convName: cName,
+              senderName: userNameOf(m.sender), text: m.text, created: m.created,
+              unread: (S.unread.get(key) || 0) > 0,
+            });
+          }
+        }
+      }
+      return out.sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 50);
+    },
+    onJumpToMessage: ({ convKey: ck, messageId }) => jumpToMessage(String(messageId), ck),
+    onSettingsChange: () => { renderTop(); renderDmList(); },
+    onBlockChange: () => { renderProfile(); },
+  });
+
+  quickSwitcher = initQuickSwitcher({
+    esc,
+    getItems: (): QuickSwitcherItem[] => {
+      const items: QuickSwitcherItem[] = [];
+      for (const u of S.friends.friends) {
+        items.push({
+          id: 'u' + u.id, type: 'dm', name: uname(u), subtitle: '@' + u.username,
+          unread: S.unread.get('u' + u.id) || 0, online: !!u.online,
+          onSelect: () => { srv?.selectHome(); void openChat(u); },
+        });
+      }
+      for (const g of S.groups) {
+        items.push({
+          id: 'g' + g.id, type: 'group', name: gname(g), subtitle: `${g.members.length} уч.`,
+          unread: S.unread.get('g' + g.id) || 0,
+          onSelect: () => { srv?.selectHome(); void openGroup(g.id); },
+        });
+      }
+      for (const s of srv?.getServers() || []) {
+        items.push({
+          id: 's' + s.id, type: 'server', name: s.name,
+          unread: srv?.getServerUnread(s.id) || 0,
+          onSelect: () => { void srv?.selectServer(s.id); },
+        });
+        for (const ch of s.channels) {
+          items.push({
+            id: 'c' + ch.id,
+            type: ch.type === 'voice' ? 'voice' : 'channel',
+            name: ch.name,
+            subtitle: s.name,
+            unread: ch.type === 'text' ? (srv?.getChannelUnread(ch.id) || 0) : 0,
+            onSelect: () => {
+              if (ch.type === 'voice') void startVoiceChannelCall(s, ch);
+              else void srv?.selectServer(s.id, ch.id);
+            },
+          });
+        }
+      }
+      return items;
+    },
+    onOpenSearch: () => search?.focus(),
+    onCycleConv: (dir) => cycleConversation(dir),
+    onToggleMute: () => { void setMute(!(C.selfMute || C.deaf)); },
+    onToggleDeafen: () => setDeaf(!C.deaf),
+  });
+
+  callExtras = initCallExtras({
+    getRoom: () => C.room,
+    isMuted: () => C.selfMute,
+    isDeafened: () => C.deaf,
+    isServerMuted: () => !!S.me?.voiceMuted,
+    toast,
+    onCameraChange: () => {
+      syncVoiceChannelState();
+      renderCall();
+    },
+  });
+}
+
+function cycleConversation(dir: -1 | 1) {
+  if (srv?.isInServer()) {
+    const s = srv.getActiveServer();
+    const chans = (s?.channels || []).filter((c) => c.type === 'text');
+    if (!chans.length) return;
+    const idx = chans.findIndex((c) => c.id === S.channelId);
+    const next = chans[(idx + dir + chans.length) % chans.length];
+    if (next) srv.selectChannel(next.id);
+    return;
+  }
+  const list: Array<{ kind: 'g' | 'u'; id: number }> = [
+    ...S.groups.map((g) => ({ kind: 'g' as const, id: g.id })),
+    ...S.friends.friends.map((u) => ({ kind: 'u' as const, id: u.id })),
+  ];
+  if (!list.length) return;
+  const curIdx = S.gid
+    ? list.findIndex((x) => x.kind === 'g' && x.id === S.gid)
+    : S.peer
+      ? list.findIndex((x) => x.kind === 'u' && x.id === S.peer!.id)
+      : -1;
+  const next = list[(curIdx + dir + list.length) % list.length];
+  if (!next) return;
+  if (next.kind === 'g') void openGroup(next.id);
+  else { const u = friend(next.id); if (u) void openChat(u); }
+}
+
+function markdownOpts() {
+  return {
+    emojify,
+    onMentionLookup: (name: string) => {
+      if (!S.me) return false;
+      const l = name.toLowerCase();
+      return l === S.me.username.toLowerCase() || l === uname(S.me).toLowerCase();
+    },
+    onChannelLookup: (name: string) => {
+      const l = name.toLowerCase();
+      const s = srv?.getActiveServer();
+      const ch = s?.channels.find((c) => c.name.toLowerCase() === l)
+        ?? srv?.getServers().flatMap((x) => x.channels).find((c) => c.name.toLowerCase() === l);
+      return ch ? ch.id : null;
+    },
+  };
+}
+
+function renderSidebar() {
+  const homeEl = document.getElementById('side-home');
+  const srvEl = document.getElementById('side-server');
+  if (!homeEl || !srvEl) return;
+  if (srv?.isInServer()) {
+    homeEl.hidden = true;
+    srvEl.hidden = false;
+    srv.renderSidebar(srvEl);
+  } else {
+    homeEl.hidden = false;
+    srvEl.hidden = true;
+  }
 }
 
 async function act(b: HTMLElement) {
@@ -713,6 +1301,44 @@ async function act(b: HTMLElement) {
       if (up) { up.cancelled = true; up.xhr.abort(); finishUpload(up); }
       return;
     }
+    case 'pins': {
+      const target = currentConvTarget();
+      if (target) void msgEditPin?.openPinsPopover(b, target);
+      return;
+    }
+    case 'threads': {
+      if (S.channelId) void tp?.openThreadsList({ channel: S.channelId }, b);
+      else if (S.gid) void tp?.openThreadsList({ group: String(S.gid) }, b);
+      return;
+    }
+    case 'mute': {
+      const ck = convKey();
+      if (ck) chatUx?.openMutePopover(b, ck);
+      return;
+    }
+    case 'inbox': return chatUx?.openInboxPopover(b);
+    case 'cam': return void callExtras?.toggleCamera();
+    case 'cammenu': return void callExtras?.openCameraMenu(b);
+    case 'ptt': return callExtras?.openPttPopover(b);
+    case 'cstats': return callExtras?.toggleStatsPopover(b, C.room);
+    case 'blockuser': {
+      if (!id || id === S.me?.id) return;
+      void chatUx?.toggleBlockUser(id).then(() => {
+        renderProfile();
+        if (document.querySelector('.dlg-bg.fullpf')) void openFullProfile(id);
+      });
+      return;
+    }
+    case 'vchannel': {
+      if (!C.channelId) return;
+      for (const s of srv?.getServers() || []) {
+        if (s.channels.some((ch) => ch.id === C.channelId)) {
+          void srv?.selectServer(s.id);
+          return;
+        }
+      }
+      return;
+    }
   }
 }
 
@@ -736,6 +1362,9 @@ function goHome() {
   closeVerity();
   S.peer = null;
   S.gid = 0;
+  S.channelId = '';
+  if (srv?.isInServer()) srv.selectHome();
+  renderSidebar();
   renderFriends();
   renderChat();
 }
@@ -849,14 +1478,19 @@ function renderRail() {
     return `<button class="rb" data-act="${g ? 'gopen' : 'open'}" data-id="${id}" title="${esc(g ? gname(g) : uname(u!))}">${g ? gavatar(g, 48) : avatar(u!, 48)}${extra}</button>`;
   };
   const unread = [...S.unread].filter(([key]) => key !== ck);
+  const inServer = !!srv?.isInServer();
   rail.innerHTML = `
-    <div class="ri sel"><button class="rb home" data-act="home" title="Личные сообщения">${ic('logo', 28)}</button></div>
+    <div class="ri ${!inServer ? 'sel' : ''}"><button class="rb home" data-act="home" title="Личные сообщения">${ic('logo', 28)}</button></div>
     ${ck && (callG || C.peer) ? `<div class="ri">${callG ? btn(ck, `<span class="rb-voice">${ic('volume', 12)}</span>`)
       : `<button class="rb" data-act="open" data-id="${C.peer!.id}" title="${esc(uname(C.peer!))} — звонок">${avatar(C.peer!, 48)}<span class="rb-voice">${ic('volume', 12)}</span></button>`}</div>` : ''}
     ${unread.map(([key, n]) => { const b = btn(key, `<span class="rb-badge">${n > 99 ? '99+' : n}</span>`); return b && `<div class="ri dot">${b}</div>`; }).join('')}
     <div class="rail-sep"></div>
+    <div id="rail-servers"></div>
+    <div class="rail-sep"></div>
     <div class="ri"><button class="rb add" data-act="tab" data-tab="add" title="Добавить в друзья">${ic('plus', 24)}</button></div>
     ${U.version ? `<div class="ri"><button class="rb add upd" data-act="update" title="Доступно обновление ${esc(U.version)} — нажмите, чтобы установить">${ic('download', 24)}</button></div>` : ''}`;
+  const rs = document.getElementById('rail-servers');
+  if (rs && srv) srv.renderRailItems(rs);
 }
 
 function renderUserbar() {
@@ -1009,11 +1643,14 @@ function renderHome() {
     </div>`;
 }
 
-// ---------- личные сообщения и группы ----------
+// ---------- личные сообщения, группы и каналы серверов ----------
 function openChat(u: User) {
   stopTyping();
   S.peer = u;
   S.gid = 0;
+  S.channelId = '';
+  if (srv?.isInServer()) srv.selectHome();
+  renderSidebar();
   return openConv();
 }
 
@@ -1021,7 +1658,38 @@ function openGroup(id: number) {
   stopTyping();
   S.peer = null;
   S.gid = id;
+  S.channelId = '';
+  if (srv?.isInServer()) srv.selectHome();
+  renderSidebar();
   return openConv();
+}
+
+async function openChannel(_server: Server, channel: ServerChannel) {
+  stopTyping();
+  S.peer = null;
+  S.gid = 0;
+  S.channelId = channel.id;
+  renderSidebar();
+  resetApps();
+  closeVerity();
+  clearStaged();
+  mpane(true);
+  srv?.markChannelRead(channel.id);
+  renderRail();
+  msgStick = true;
+  renderChat();
+  const key = 'c' + channel.id;
+  if (!S.msgs.has(key)) {
+    try {
+      const raw = await api(`/api/channels/${encodeURIComponent(channel.id)}/messages`);
+      const list = (Array.isArray(raw) ? raw : raw?.messages || []).map((m: any) => normalizeChannelMsg(m, channel.id));
+      const merged = new Map<number, Msg>([...list, ...(S.msgs.get(key) || [])].map((m: Msg) => [m.id, m]));
+      S.msgs.set(key, [...merged.values()].sort((a, b) => a.id - b.id));
+      if (convKey() === key) renderMessages();
+    } catch (err) {
+      toast((err as Error).message);
+    }
+  }
 }
 
 async function openConv() {
@@ -1048,6 +1716,32 @@ async function openConv() {
 }
 
 function renderTop() {
+  const ck = convKey();
+  const muted = ck ? !!chatUx?.getConvSetting(ck).muted : false;
+  const commonBtns = (withThreads: boolean) => `
+    ${withThreads ? `<button class="tb-btn" data-act="threads" title="Ветки">${ic('thread', 20)}</button>` : ''}
+    <button class="tb-btn" data-act="pins" title="Закреплённые сообщения">${ic('pin', 20)}</button>
+    <button class="tb-btn ${muted ? 'on' : ''}" data-act="mute" title="${muted ? 'Уведомления отключены' : 'Настройки уведомлений'}">${ic(muted ? 'bellOff' : 'bell', 20)}</button>
+    <button class="tb-btn" data-act="inbox" title="Входящие и закладки">${ic('inbox', 20)}</button>
+    <span class="tb-search-host" id="tb-search-host"></span>`;
+  const mountSearch = () => {
+    const host = document.getElementById('tb-search-host');
+    const bodyEl = document.querySelector<HTMLElement>('.main > .body');
+    if (host && search) search.mount(host, bodyEl);
+  };
+
+  if (S.channelId && srv?.isInServer()) {
+    $('#topbar').innerHTML = `
+      ${BACK}<div class="tb-ch-host" id="tb-ch-host" style="flex:1;min-width:0;display:flex;align-items:center;"></div>
+      <div class="tb-actions">
+        ${commonBtns(true)}
+        <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть список участников' : 'Показать список участников'}">${ic('friends', 22)}</button>
+      </div>`;
+    const chHost = document.getElementById('tb-ch-host');
+    if (chHost) srv.renderChannelHeader(chHost);
+    mountSearch();
+    return;
+  }
   const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
   if (g) {
@@ -1058,8 +1752,10 @@ function renderTop() {
         <button class="tb-btn ${g.call.length && !inCall ? 'live' : ''}" data-act="gcall" data-id="${g.id}" title="${g.call.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
         <button class="tb-btn ${P.conv === 'g' + g.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
         <button class="tb-btn" data-act="gadd" data-id="${g.id}" title="Добавить друзей в группу">${ic('addFriend', 22)}</button>
+        ${commonBtns(true)}
         <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть список участников' : 'Показать список участников'}">${ic('friends', 22)}</button>
       </div>`;
+    mountSearch();
     return;
   }
   if (!p) return;
@@ -1069,8 +1765,10 @@ function renderTop() {
       <button class="tb-btn ${directCalls.get(p.id)?.length ? 'live' : ''}" data-act="call" data-id="${p.id}" title="${directCalls.get(p.id)?.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
       <button class="tb-btn ${P.conv === 'u' + p.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
       <button class="tb-btn" data-act="gnew" data-id="${p.id}" title="Создать группу с ${esc(uname(p))}">${ic('addFriend', 22)}</button>
+      ${commonBtns(false)}
       <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть профиль' : 'Показать профиль'}">${ic('account', 22)}</button>
     </div>`;
+  mountSearch();
 }
 
 const MAX_FILE = 500 * 1024 * 1024; // как на сервере
@@ -1157,7 +1855,7 @@ function renderAttShelf() {
   });
 }
 
-const composerHint = (c: Conv) => `Написать ${c.to.group ? `в «${c.name}»` : c.name} · /app — приложение`;
+const composerHint = (c: Conv) => `Написать ${c.to.channel ? c.name : c.to.group ? `в «${c.name}»` : c.name} · /app — приложение`;
 
 const typingUsers = new Map<string, Map<number, number>>();
 let typingConv: Conv | null = null, typingSent = 0, typingTimer = 0;
@@ -1208,7 +1906,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) stopT
 function renderCallPreview() {
   const el = document.getElementById('call-preview'), c = conv();
   if (!el || !c) return;
-  const ids = c.to.group ? group(c.to.group)?.call || [] : directCalls.get(c.to.peer) || [];
+  const ids = c.to.channel ? [] : c.to.group ? group(Number(c.to.group))?.call || [] : directCalls.get(Number(c.to.peer)) || [];
   el.hidden = !ids.length || (C.state !== 'idle' && callKey() === c.key);
   if (el.hidden) { el.innerHTML = ''; return; }
   const users = ids.map((id) => userById(id)).filter((u): u is User => !!u);
@@ -1221,6 +1919,9 @@ function renderCallPreview() {
 function renderChat() {
   stopTyping();
   stopComposerTools();
+  detachJump?.(); detachJump = null;
+  detachAc?.(); detachAc = null;
+  detachRx?.(); detachRx = null;
   syncCallBox();
   const c = conv();
   if (!c) return renderHome();
@@ -1237,6 +1938,7 @@ function renderChat() {
         <button type="button" class="att-btn" id="attach" title="Отправить файл">${ic('attach', 24)}</button>
         <input type="file" id="attfile" multiple hidden>
         <textarea rows="1" maxlength="4000" placeholder="${esc(composerHint(c))}"></textarea>
+        <button type="button" class="ibtn" id="poll-btn" title="Создать опрос" aria-label="Создать опрос">${ic('poll', 20)}</button>
         <button type="button" class="ibtn" id="voice-btn" title="Записать голосовое" aria-label="Записать голосовое">${ic('mic',22)}</button>
         <button type="button" class="gif-btn" id="sticker-btn" title="Мои стикеры" aria-label="Мои стикеры">▧</button>
         <button type="button" class="gif-btn" id="gifbtn" title="Гифки"><span>GIF</span></button>
@@ -1245,6 +1947,10 @@ function renderChat() {
   const ta = $<HTMLTextAreaElement>('#send textarea');
   const pick = $<HTMLInputElement>('#attfile');
   $('#attach').onclick = () => pick.click();
+  $('#poll-btn').onclick = () => {
+    const target = S.channelId ? { channel: S.channelId } : S.gid ? { group: String(S.gid) } : S.peer ? { peer: String(S.peer.id) } : {};
+    tp?.openPollComposer(target);
+  };
   bindEmoji(ta, $('#emobtn'), $('#send .ac'));
   $('#gifbtn').onclick = () => openGifPicker($('#gifbtn'), c);
   pick.onchange = () => { if (pick.files?.length) stageFiles(pick.files); pick.value = ''; ta.focus(); };
@@ -1256,6 +1962,38 @@ function renderChat() {
   const box = $('#msgs');
   bindMessageTools(box);
   bindComposerTools(c);
+  bindMarkdownInteractions(box, {
+    onMentionClick: (username) => {
+      const lower = username.toLowerCase();
+      const all: User[] = [
+        ...(S.me ? [S.me] : []),
+        ...S.friends.friends,
+        ...S.groups.flatMap((g) => g.members),
+        ...((srv?.getServers().flatMap((s) => s.members || []) || []) as User[]),
+      ];
+      const u = all.find((x) => x.username.toLowerCase() === lower || uname(x).toLowerCase() === lower);
+      if (u) {
+        const anchor = box.querySelector<HTMLElement>(`[data-md-mention="${username}"]`) || box;
+        if (u.id === S.me?.id) openSelfPop(anchor);
+        else openUserPop(u.id, anchor);
+      }
+    },
+    onChannelClick: (channelId) => {
+      for (const s of srv?.getServers() || []) {
+        const ch = s.channels.find((x) => x.id === channelId || x.name.toLowerCase() === channelId.toLowerCase());
+        if (ch) {
+          if (ch.type === 'voice') void startVoiceChannelCall(s, ch);
+          else void srv?.selectServer(s.id, ch.id);
+          return;
+        }
+      }
+    },
+  });
+  if (reactions) detachRx = reactions.bindReactions(box);
+  if (chatUx) {
+    detachJump = chatUx.attachJumpToPresent(box);
+    detachAc = chatUx.attachComposerAutocomplete(ta);
+  }
   box.onscroll = () => { msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80; };
   // картинка без известного размера догрузилась — не даём ленте уехать вверх
   box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
@@ -1280,8 +2018,14 @@ function renderChat() {
       ta.value = '';
       grow();
       noteUsed(text);
-      try { await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text, reply }); if(replyId(c.key)===reply)clearReply(c.key); }
-      catch (err) { ta.value=text; grow(); toast((err as Error).message); }
+      try {
+        if (c.to.channel) {
+          await api(`/api/channels/${encodeURIComponent(String(c.to.channel))}/messages`, { text, reply });
+        } else {
+          await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text, reply });
+        }
+        if (replyId(c.key) === reply) clearReply(c.key);
+      } catch (err) { ta.value = text; grow(); toast((err as Error).message); }
     }
     for (const s of filesToSend) {
       uploadFile(c, s.file, {reply});
@@ -1291,7 +2035,10 @@ function renderChat() {
   ta.addEventListener('input', grow);
   ta.addEventListener('input', () => sendTyping(c, ta.value));
   ta.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented) return; // Enter выбрал подсказку эмодзи
+    if (e.defaultPrevented) return; // Enter выбрал подсказку эмодзи/упоминания
+    if (e.key === 'ArrowUp' && !ta.value.trim() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+      if (msgEditPin?.editLastOwnMessage()) { e.preventDefault(); return; }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   renderAttShelf();
@@ -1582,10 +2329,14 @@ function renderMessages() {
   const me = S.me!;
   const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
+  const ch = S.channelId ? srv?.getActiveChannel() : null;
   const msgsList = S.msgs.get(c.key) || [];
   const previousTop=box.scrollTop, shouldStick=msgStick;
   let html = '';
-  if (msgsList.length === 0 && mascotOn()) {
+  if (ch) {
+    html = `<div class="intro"><div class="av grp" style="--s:80px;--c:var(--accent);font-size:40px;font-weight:700">#</div><h1>Добро пожаловать в #${esc(ch.name)}!</h1>
+      <p>${ch.topic ? esc(ch.topic) : `Это начало канала <b>#${esc(ch.name)}</b>.`}</p></div>`;
+  } else if (msgsList.length === 0 && mascotOn()) {
     html = `<div class="intro intro-empty-nova">
       <img src="${novaWave}" class="nova-chat-img" alt="Нова" draggable="false">
       <h1>${p ? esc(uname(p)) : esc(c.name)}</h1>
@@ -1620,13 +2371,17 @@ function renderMessages() {
     const trailing = link
       ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
       : (card || lcards) + (m.file ? renderAtt(m.file) : '');
+    const editedBadge = msgEditPin ? msgEditPin.renderEditedBadge(m.edited) : '';
     const para = !link && m.text && !card
-      ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${linkify(emojify(m.text))}${!trailing ? receipt : ''}</p>`
+      ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${renderMarkdown(m.text, markdownOpts())}${editedBadge}${!trailing ? receipt : ''}</p>`
       : '';
     const tail = trailing
       ? (receipt ? `<div class="msg-media-row"><div class="msg-media-content">${trailing}</div>${receipt}</div>` : trailing)
       : (!para && receipt ? receipt : '');
-    const text = replyMarkup(m) + para + tail;
+    const pollHtml = m.poll && tp ? tp.renderPollCard(m.poll, String(me.id)) : '';
+    const rxHtml = m.reactions?.length && reactions ? reactions.renderReactions(String(m.id), m.reactions, String(me.id)) : '';
+    const threadHtml = m.threadCount && tp ? tp.renderThreadBadge(String(m.id), m.threadCount, m.threadId) : '';
+    const text = replyMarkup(m) + para + tail + pollHtml + rxHtml + threadHtml;
     // подряд идущие сообщения одного автора в пределах 7 минут — одной группой, как в Discord
     if (prev && prev.sender === m.sender && m.created - prev.created < 7 * 60e3 && sameDay(prev.created, m.created)) {
       html += `<div class="msg cont" data-mid="${m.id}">${del}<time>${new Date(m.created).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}</time>${text}</div>`;
@@ -1831,8 +2586,13 @@ document.addEventListener('drop', (e) => e.preventDefault());
 function renderProfile() {
   if (verityOn() && verityOpen()) return; // справа — настроение Верити, его рисует verity.ts
   const box = document.getElementById('profile');
-  const p = S.peer;
   if (!box) return;
+  if (S.channelId && srv?.isInServer()) {
+    box.hidden = !S.showProfile;
+    if (!box.hidden) srv.renderMemberList(box);
+    return;
+  }
+  const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
   if (g) {
     box.hidden = !S.showProfile;
@@ -1849,12 +2609,16 @@ function renderProfile() {
     .map((g) => `<div class="pf-row" data-act="gopen" data-id="${g.id}">${gavatar(g, 32)}<span>${esc(gname(g))}</span></div>`);
   const friends = (prof?.mutualFriends ?? []).map(friend).filter((u): u is User => !!u)
     .map((u) => `<div class="pf-row" data-act="user" data-id="${u.id}">${avatar(u, 32, true)}<span>${esc(uname(u))}</span></div>`);
+  const blocked = !!chatUx?.isUserBlocked(p.id);
   box.innerHTML = `
     <div class="pf">
-      ${cardHtml(p, 'side', infoHtml(p) + (groups.length || friends.length
+      ${cardHtml(p, 'side', infoHtml(p) + '<div class="pc-sec" id="pf-note-host"></div>' + (groups.length || friends.length
         ? `<div class="pc-sec pf-muts">${mutual('Общие группы', groups)}${mutual('Общие друзья', friends)}</div>` : ''))}
       <button class="pf-btn" data-act="fullprofile" data-id="${p.id}">Открыть полный профиль</button>
+      <button class="pf-btn ${blocked ? '' : 'red'}" data-act="blockuser" data-id="${p.id}">${ic('ban', 16)}${blocked ? 'Разблокировать' : 'Заблокировать'}</button>
     </div>`;
+  const noteHost = document.getElementById('pf-note-host');
+  if (noteHost && chatUx) noteHost.append(chatUx.renderUserNoteBox(p.id));
 }
 
 // ---------- профили ----------
@@ -2069,18 +2833,21 @@ function renderMe() {
   renderMessages();
 }
 
-// Кнопки под чужим профилем: написать/позвонить другу или заявка в друзья
+// Кнопки под чужим профилем: написать/позвонить другу или заявка в друзья + Заблокировать
 function userActions(u: User) {
+  const blocked = !!chatUx?.isUserBlocked(u.id);
+  const blockBtn = `<button class="btn sec ${blocked ? '' : 'red'}" data-act="blockuser" data-id="${u.id}" title="${blocked ? 'Разблокировать пользователя' : 'Заблокировать пользователя'}">${ic('ban', 16)}</button>`;
   if (friend(u.id)) return `
     <div class="pc-btns">
       <button class="btn" data-act="open" data-id="${u.id}">${ic('chat', 18)}Написать</button>
       <button class="btn sec pc-call" data-act="call" data-id="${u.id}" title="Позвонить">${ic('phone', 18)}</button>
+      ${blockBtn}
     </div>`;
   if (S.friends.incoming.some((x) => x.id === u.id))
-    return `<div class="pc-btns"><button class="btn green" data-act="accept" data-id="${u.id}">${ic('check', 18)}Принять заявку в друзья</button></div>`;
+    return `<div class="pc-btns"><button class="btn green" data-act="accept" data-id="${u.id}">${ic('check', 18)}Принять заявку в друзья</button>${blockBtn}</div>`;
   if (S.friends.outgoing.some((x) => x.id === u.id))
-    return `<div class="pc-btns"><button class="btn sec" disabled>Запрос дружбы отправлен</button></div>`;
-  return `<div class="pc-btns"><button class="btn" data-act="addfriend" data-id="${u.id}">${ic('addFriend', 18)}Добавить в друзья</button></div>`;
+    return `<div class="pc-btns"><button class="btn sec" disabled>Запрос дружбы отправлен</button>${blockBtn}</div>`;
+  return `<div class="pc-btns"><button class="btn" data-act="addfriend" data-id="${u.id}">${ic('addFriend', 18)}Добавить в друзья</button>${blockBtn}</div>`;
 }
 
 // «3 общих друга • 2 общие группы» с аватарками, как в Discord
@@ -2102,13 +2869,19 @@ async function openUserPop(id: number, anchor: HTMLElement) {
   const place = placeFor(anchor);
   const draw = () => {
     const u = userById(id)!;
-    return cardHtml(u, 'pop', mutualLine(id) + infoHtml(u) + userActions(u)
+    return cardHtml(u, 'pop', mutualLine(id) + infoHtml(u) + '<div class="pc-sec" data-note-host></div>' + userActions(u)
       + `<button class="pc-full" data-act="fullprofile" data-id="${id}">Открыть полный профиль</button>`);
   };
+  const mountNote = (container: HTMLElement) => {
+    const nh = container.querySelector<HTMLElement>('[data-note-host]');
+    if (nh && chatUx) nh.append(chatUx.renderUserNoteBox(id));
+  };
   const el = showPop(anchor, draw(), place);
+  mountNote(el);
   await loadProfile(id);
   if (!el.isConnected || !userById(id)) return;
   el.innerHTML = draw();
+  mountNote(el);
   placePop(el, anchor, place);
 }
 
@@ -2126,7 +2899,7 @@ async function openFullProfile(id: number) {
       : gr.map((g) => `<div class="pf-row" data-act="gopen" data-id="${g.id}">${gavatar(g, 40)}<div><b>${esc(gname(g))}</b><span>${g.members.length} ${plural(g.members.length, 'участник', 'участника', 'участников')}</span></div></div>`);
     const self = id === S.me?.id;
     return `
-      <div class="fp-left">${cardHtml(u, 'full', (self ? '' : userActions(u)) + infoHtml(u))}</div>
+      <div class="fp-left">${cardHtml(u, 'full', (self ? '' : userActions(u)) + infoHtml(u) + (self ? '' : '<div class="pc-sec" data-note-host></div>'))}</div>
       <div class="fp-right">
         <nav class="fp-tabs">
           <button data-tab="friends" class="${tab === 'friends' ? 'sel' : ''}">Общие друзья${p ? ` — ${fr.length}` : ''}</button>
@@ -2135,19 +2908,25 @@ async function openFullProfile(id: number) {
         <div class="fp-list">${rows.join('') || `<div class="fp-empty">${!p ? '<span class="spin"></span>' : self ? 'Это вы 🙂' : tab === 'friends' ? 'Нет общих друзей' : 'Нет общих групп'}</div>`}</div>
       </div>`;
   };
+  const mountNote = (container: HTMLElement) => {
+    if (id === S.me?.id || !chatUx) return;
+    const nh = container.querySelector<HTMLElement>('[data-note-host]');
+    if (nh) nh.append(chatUx.renderUserNoteBox(id));
+  };
   const bg = showDlg('fullpf', draw());
   const dlg = $('.dlg', bg);
+  mountNote(dlg);
   bg.onclick = (e) => {
     const t = e.target as HTMLElement;
     const tb = t.closest<HTMLElement>('[data-tab]');
-    if (tb) { tab = tb.dataset.tab as typeof tab; dlg.innerHTML = draw(); return; }
+    if (tb) { tab = tb.dataset.tab as typeof tab; dlg.innerHTML = draw(); mountNote(dlg); return; }
     const b = t.closest<HTMLElement>('[data-act]');
     if (!b || b.hasAttribute('disabled')) return;
-    if (b.dataset.act !== 'accept' && b.dataset.act !== 'addfriend') closeDlg();
-    act(b).then(() => { if (bg.isConnected) dlg.innerHTML = draw(); });
+    if (b.dataset.act !== 'accept' && b.dataset.act !== 'addfriend' && b.dataset.act !== 'blockuser') closeDlg();
+    act(b).then(() => { if (bg.isConnected) { dlg.innerHTML = draw(); mountNote(dlg); } });
   };
   await loadProfile(id);
-  if (bg.isConnected) dlg.innerHTML = draw();
+  if (bg.isConnected) { dlg.innerHTML = draw(); mountNote(dlg); }
 }
 
 // Свой статус — «пузырь» у аватарки
@@ -2320,10 +3099,23 @@ function connectWs() {
     loadGroups().catch(() => {});
     loadConversations();
     const current=conv();
-    if(current){loadReads(current);api(current.to.group?'/api/group/messages?group='+current.to.group:'/api/dm/messages?peer='+current.to.peer).then((messages:Msg[])=>{
-      S.msgs.set(current.key,messages);if(convKey()===current.key)renderMessages();
-    }).catch(()=>{});}
-    // сервер узнаёт, кто в групповом звонке, по соединению — после обрыва напоминаем
+    if(current){
+      loadReads(current);
+      const url = current.to.channel
+        ? `/api/channels/${encodeURIComponent(String(current.to.channel))}/messages`
+        : current.to.group
+          ? '/api/group/messages?group=' + current.to.group
+          : '/api/dm/messages?peer=' + current.to.peer;
+      api(url).then((raw: any) => {
+        const messages: Msg[] = current.to.channel
+          ? (Array.isArray(raw) ? raw : raw?.messages || []).map((m: any) => normalizeChannelMsg(m, String(current.to.channel)))
+          : raw;
+        S.msgs.set(current.key, messages);
+        if (convKey() === current.key) renderMessages();
+      }).catch(() => {});
+    }
+    // сервер узнаёт, кто в групповом звонке / голосовом канале, по соединению — после обрыва напоминаем
+    if (C.channelId && C.state !== 'idle') syncVoiceChannelState(true);
     if (C.gid && C.state !== 'idle') wsSend({ type: 'gcall_join', group: C.gid, ring: false });
     if (C.peer && C.room && C.state !== 'idle') wsSend({ type: 'dcall_join', peer: C.peer.id });
     if (afk) wsSend({ type: 'afk', afk: true });
@@ -2382,7 +3174,30 @@ function notifyMsg(m: Msg) {
 }
 
 function onEvent(ev: any) {
+  if (tp?.handleWs(ev)) return;
   switch (ev.type) {
+    case 'server_created':
+    case 'server_updated':
+    case 'server_deleted':
+    case 'server_member_join':
+    case 'server_member_leave':
+    case 'channel_created':
+    case 'channel_updated':
+    case 'channel_deleted':
+    case 'channel_message':
+    case 'role_updated':
+    case 'voice_channel_state':
+      srv?.handleWs(ev);
+      break;
+    case 'message_edited':
+      msgEditPin?.onMessageEdited(ev);
+      break;
+    case 'reaction_update':
+      reactions?.onReactionUpdate(ev);
+      break;
+    case 'pin_update':
+      msgEditPin?.onPinUpdate(ev);
+      break;
     case 'message_read': readEvent(ev); break;
     case 'typing': {
       if (ev.user === S.me?.id || typeof ev.conv !== 'string') break;
@@ -2530,6 +3345,8 @@ const C = {
   room: null as Room | null,
   peer: null as User | null, // звонок другу
   gid: 0, // звонок в группе (тогда peer = null)
+  channelId: '' as string, // голосовой канал сервера (ch_<id>)
+  channelName: '' as string,
   state: 'idle' as 'idle' | 'calling' | 'incall',
   incoming: null as User | null,
   incomingG: 0, // нам звонят в группе
@@ -2566,9 +3383,21 @@ type Carry = { mic: boolean; tracks: { track: MediaStreamTrack; source: Track.So
 setSfxOutput(C.outId);
 
 // беседа, в которой идёт звонок (тот же ключ, что у conv())
-const callKey = () => C.gid ? 'g' + C.gid : C.peer ? 'u' + C.peer.id : '';
-const callName = () => C.gid ? (group(C.gid) ? gname(group(C.gid)!) : 'Группа') : (C.peer ? uname(C.peer) : '');
+const callKey = () => C.channelId ? 'c' + C.channelId : C.gid ? 'g' + C.gid : C.peer ? 'u' + C.peer.id : '';
+const callName = () => C.channelId ? (C.channelName || 'Голосовой канал') : C.gid ? (group(C.gid) ? gname(group(C.gid)!) : 'Группа') : (C.peer ? uname(C.peer) : '');
 const ringing = () => !!C.incoming || !!C.incomingG;
+
+function syncVoiceChannelState(join = false) {
+  if (!C.channelId || C.state === 'idle') return;
+  wsSend({
+    type: join ? 'voice_join' : 'voice_state',
+    channelId: C.channelId,
+    muted: C.selfMute || C.deaf || !!S.me?.voiceMuted,
+    deafened: C.deaf,
+    video: callExtras?.isCameraEnabled() ?? false,
+    screen: C.room?.localParticipant.isScreenShareEnabled ?? false,
+  });
+}
 
 function setRelay(on: boolean) {
   C.relay = on;
@@ -2593,6 +3422,7 @@ async function setMute(mute: boolean) {
   } catch {
     toast('Нет доступа к микрофону');
   }
+  syncVoiceChannelState();
   renderCall();
 }
 
@@ -2604,6 +3434,7 @@ function setDeaf(deaf: boolean) {
   callW.deafen(deaf);
   document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => (a.muted = C.deaf));
   C.room?.localParticipant.setMicrophoneEnabled(!deaf && !C.selfMute && !S.me?.voiceMuted).then(renderCall, () => {});
+  syncVoiceChannelState();
   renderCall();
 }
 
@@ -2684,7 +3515,8 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
   if(!window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia)throw new Error('Звонки требуют Chromium и HTTPS. На Linux используйте AppImage Startrack или Chrome/Firefox.');
   const gen = C.gen;
   const peer = C.peer;
-  const { url, token } = await api('/api/call/token', C.gid ? { group: C.gid } : { peer: peer!.id }, 7000, 2);
+  const tokenBody = C.channelId ? { channel: C.channelId } : C.gid ? { group: C.gid } : { peer: peer!.id };
+  const { url, token } = await api('/api/call/token', tokenBody, 7000, 2);
   if (gen !== C.gen) throw new Error('звонок отменён');
   // VPN смотрим по адресу медиасервера: туда идут звук и видео
   if (!carry && mode === 'auto') { C.vpn = await detectVpn(url); C.rejoins = 0; }
@@ -2802,8 +3634,26 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
       try{await room.localParticipant.setMicrophoneEnabled(true,{deviceId:'default'});}catch{toast('Микрофон не найден. Проверьте устройства в настройках звука.');}
     }else toast(name==='NotAllowedError'?'Разрешите микрофон в настройках сайта или системы.':'Не удалось включить микрофон: '+(err as Error).message);
   }
+  await callExtras?.syncMicForMode().catch(() => {});
+  if (C.channelId) syncVoiceChannelState(true);
   renderCall();
   return room;
+}
+
+async function startVoiceChannelCall(_server: Server, channel: ServerChannel) {
+  if (C.channelId === channel.id && C.state !== 'idle') return;
+  if (C.state !== 'idle') hangup(true);
+  C.channelId = channel.id;
+  C.channelName = channel.name;
+  C.gid = 0;
+  C.peer = null;
+  setCallState('incall');
+  try {
+    await joinRoom();
+  } catch (err) {
+    toast('Не удалось подключиться к голосовому каналу: ' + (err as Error).message);
+    hangup(false);
+  }
 }
 
 async function startCall(peer: User) {
@@ -2960,10 +3810,13 @@ function hangup(notify: boolean) {
   if (notify && C.peer && C.state !== 'idle') wsSend({ type: 'call_end', to: C.peer.id });
   if (C.peer) wsSend({ type: 'dcall_leave', peer: C.peer.id });
   if (C.gid) wsSend({ type: 'gcall_leave', group: C.gid });
+  if (C.channelId) wsSend({ type: 'voice_leave', channelId: C.channelId });
   const room = C.room;
   C.room = null;
   C.peer = null;
   C.gid = 0;
+  C.channelId = '';
+  C.channelName = '';
   C.state = 'idle';
   C.focus = '';
   streamViewers.clear();
@@ -3046,12 +3899,13 @@ setInterval(async () => {
   C.brCap = next >= max ? 0 : next;
 }, 2000);
 
-// Панель звонка видна только в беседе, где идёт звонок; «Скрыть чат» растягивает её на всю высоту
+// Панель звонка видна только в беседе, где идёт звонок (или в сервере для голосового канала); «Скрыть чат» растягивает её на всю высоту
 function syncCallBox() {
   renderParty();
   const box = document.getElementById('call');
   if (!box) return;
-  box.hidden = C.state === 'idle' || !callKey() || convKey() !== callKey();
+  const inVoiceServer = !!C.channelId && !!srv?.getActiveServer()?.channels.some((ch) => ch.id === C.channelId);
+  box.hidden = C.state === 'idle' || !callKey() || (!inVoiceServer && convKey() !== callKey());
   box.classList.toggle('full', C.full);
   box.style.height = C.full || !C.height ? '' : C.height + 'px';
   document.querySelector('.main')?.classList.toggle('callfull', C.full && !box.hidden);
@@ -3084,16 +3938,21 @@ function renderCall() {
   if (C.state === 'incall' && C.room && !C.room.remoteParticipants.size && !C.net)
     $('#netst').textContent = 'Вы одни в звонке · другие могут присоединиться';
   const fs = !!document.fullscreenElement;
+  const camOn = callExtras?.isCameraEnabled() ?? false;
+  const pttOn = callExtras?.getVoiceMode() === 'ptt';
   $('#cctl').innerHTML = `
     <button class="cbtn side" data-act="callfull" title="${C.full ? 'Показать чат' : 'Скрыть чат'}">${ic(C.full ? 'chevronUp' : 'chevronDown', 24)}</button>
     <div class="cgroup">
       <button class="cbtn ${muted ? 'off' : ''}" data-act="mic" title="${muted ? 'Включить микрофон' : 'Выключить микрофон'}">${ic(muted ? 'micOff' : 'mic')}</button>
       <button class="cbtn ${C.deaf ? 'off' : ''}" data-act="deaf" title="${C.deaf ? 'Включить звук' : 'Отключить звук'}">${ic(C.deaf ? 'headsetOff' : 'headset')}</button>
+      <button class="cbtn ${pttOn ? 'on' : ''}" data-act="ptt" title="${pttOn ? `Push-to-Talk (${callExtras?.formatKeyCode(callExtras.getPttKey()) || 'V'})` : 'Режим ввода (VAD / Push-to-Talk)'}">${ic('ptt')}</button>
     </div>
     <div class="cgroup">
+      <button class="cbtn ${camOn ? 'on' : ''}" id="cam-btn" data-act="cam" title="${camOn ? 'Выключить камеру (ПКМ — выбор камеры)' : 'Включить камеру (ПКМ — выбор камеры)'}">${ic(camOn ? 'camera' : 'cameraOff')}</button>
       <button class="cbtn ${scr ? 'on' : ''}" data-act="screen" title="${scr ? 'Остановить демонстрацию' : 'Демонстрация экрана'}">${ic('screen')}</button>
       <button class="cbtn ${document.querySelector('.sb-pop') ? 'sel' : ''}" data-act="sb" title="Звуковая панель">${ic('soundboard')}</button>
       <button class="cbtn ${callW.on() ? 'on' : ''}" data-act="yt" title="${callW.on() ? 'Смотрим и слушаем вместе — открыть' : 'Смотреть и слушать вместе: YouTube, Spotify, музыка'}">${ic('music')}</button>
+      <button class="cbtn" data-act="cstats" title="Статистика соединения">${ic('signal')}</button>
       <button class="cbtn" data-act="settings" data-tab="voice" title="Настройки голоса и демонстрации">${ic('gear')}</button>
     </div>
     <button class="cbtn hang" data-act="hangup" title="Выйти из звонка">${ic('hangup', 26)}</button>
@@ -3101,6 +3960,13 @@ function renderCall() {
       <button class="cbtn side" data-act="strip" title="${C.strip ? 'Скрыть участников' : 'Показать участников'}" ${C.focus ? '' : 'hidden'}>${ic(C.strip ? 'chevronDown' : 'chevronUp', 18)}${ic('friends', 18)}</button>
       <button class="cbtn side" data-act="callfs" title="${fs ? 'Выйти из полноэкранного режима' : 'Во весь экран'}">${ic(fs ? 'fsExit' : 'fs', 24)}</button>
     </div>`;
+  const camBtn = document.getElementById('cam-btn');
+  if (camBtn) {
+    camBtn.oncontextmenu = (e) => {
+      e.preventDefault();
+      void callExtras?.openCameraMenu(camBtn);
+    };
+  }
   renderStage();
 }
 
@@ -3156,15 +4022,18 @@ function renderVoicebar() {
   const scr = C.room?.localParticipant.isScreenShareEnabled ?? false;
   const st = C.state === 'calling' ? ['wait', 'Вызов…'] : C.net ? ['warn', 'Восстанавливаю связь'] : !C.room ? ['wait', 'Подключение…'] : ['', 'Голос подключён'];
   vb.hidden = false;
+  const vbAct = C.channelId ? 'data-act="vchannel"' : `data-act="${C.gid ? 'gopen' : 'open'}" data-id="${C.gid || C.peer!.id}"`;
   vb.innerHTML = `
     <div class="vb-row">
-      <div class="vb-info" data-act="${C.gid ? 'gopen' : 'open'}" data-id="${C.gid || C.peer!.id}" title="Открыть беседу">
+      <div class="vb-info" ${vbAct} title="Открыть беседу">
         <div class="vb-st ${st[0]}">${ic('signal', 16)}${st[1]}</div>
         <div class="vb-peer">${esc(callName())}${C.relay || C.relayAuto || C.vpn ? ' • TCP' : ''}</div>
       </div>
+      <button class="ibtn" data-act="cstats" title="Статистика соединения">${ic('signal', 18)}</button>
       <button class="ibtn" data-act="hangup" title="Отключиться">${ic('hangup')}</button>
     </div>
     <div class="vb-btns">
+      <button class="vbtn ${callExtras?.isCameraEnabled() ? 'on' : ''}" data-act="cam" title="Камера">${ic(callExtras?.isCameraEnabled() ? 'camera' : 'cameraOff')}</button>
       <button class="vbtn ${scr ? 'on' : ''}" data-act="screen" title="${scr ? 'Остановить демонстрацию' : 'Демонстрация экрана'}">${ic('screen')}</button>
       <button class="vbtn" data-act="sb" title="Звуковая панель">${ic('soundboard')}</button>
       <button class="vbtn ${callW.on() ? 'on' : ''}" data-act="yt" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music')}</button>
@@ -3255,12 +4124,27 @@ function renderStage() {
 function drawUserTile(el: HTMLElement, s: TileSpec) {
   const u = s.u!;
   const muted = s.p ? !s.p.isMicrophoneEnabled : false;
+  const camPub = s.p ? [...s.p.videoTrackPublications.values()].find((p) => p.source === Track.Source.Camera && p.track && !p.isMuted) : undefined;
+  const camTrack = camPub?.track;
   // перерисовываем, только если что-то поменялось: иначе гифка-аватарка начинала бы сначала
-  const sig = [u.avatar, uname(u), u.banner, u.bcolor, muted, s.wait].join('|');
+  const sig = [u.avatar, uname(u), u.banner, u.bcolor, muted, s.wait, !!camTrack].join('|');
   if (el.dataset.sig !== sig) {
     el.dataset.sig = sig;
-    el.innerHTML = `<div class="t-bg" style="${bannerStyle(u)}"></div><div class="t-av">${avatar(u, 80)}</div>
+    el.innerHTML = `<div class="t-bg" style="${bannerStyle(u)}"></div><div class="t-cam" ${camTrack ? '' : 'hidden'}></div><div class="t-av" ${camTrack ? 'hidden' : ''}>${avatar(u, 80)}</div>
       <div class="t-label">${muted ? `<span class="t-mute">${ic('micOff', 14)}</span>` : ''}<span>${esc(uname(u))}</span></div>`;
+  }
+  const camBox = el.querySelector<HTMLElement>('.t-cam');
+  if (camBox) {
+    const shown = camBox.querySelector('video') as (HTMLVideoElement & { lkTrack?: unknown }) | null;
+    if (camTrack && shown?.lkTrack !== camTrack) {
+      const v = Object.assign(camTrack.attach() as HTMLVideoElement, { lkTrack: camTrack });
+      v.muted = true;
+      v.playsInline = true;
+      camBox.replaceChildren(v);
+    } else if (!camTrack && shown) {
+      shown.srcObject = null;
+      camBox.replaceChildren();
+    }
   }
   el.classList.toggle('speak', !!s.p?.isSpeaking);
   el.classList.toggle('wait', !!s.wait);
@@ -4101,7 +4985,10 @@ function renderSettingsTab() {
         </div>
       ` : ''}
 
-      <div class="setting-group-title">Персонализация и маскот</div>
+      <div class="setting-group-title">Отображение чата</div>
+      <div id="ux-appearance" style="margin-top: 10px;"></div>
+
+      <div class="setting-group-title" style="margin-top: 24px;">Персонализация и маскот</div>
       <label class="switch-row" style="margin-top: 10px;">
         <div>
           <b>Маскот Нова</b>
@@ -4138,6 +5025,9 @@ function renderSettingsTab() {
         if (event.detail === 0) box.querySelector<HTMLButtonElement>(`[data-tid="${id}"]`)?.focus();
       };
     });
+
+    const uxApp = document.getElementById('ux-appearance');
+    if (uxApp && chatUx) chatUx.renderAppearanceControls(uxApp);
 
     const mToggle = document.getElementById('mascot_toggle') as HTMLInputElement | null;
     if (mToggle) {
@@ -4459,6 +5349,9 @@ function renderSettingsTab() {
     <label class="radio"><input type="radio" name="prof" value="1" ${C.ns ? 'checked' : ''}><div><b>Изоляция голоса</b><span>Только ваш голос: шумоподавление, эхоподавление и автоусиление</span></div></label>
     <label class="radio"><input type="radio" name="prof" value="0" ${C.ns ? '' : 'checked'}><div><b>Студия</b><span>Чистый звук: открытый микрофон без обработки</span></div></label>
     <hr>
+    <h3>Режим микрофона (Push-to-Talk)</h3>
+    <div id="ce-ptt-settings"></div>
+    <hr>
     <h3>Демонстрация экрана</h3>
     <div class="grid3">
       <label class="fld"><span>Качество</span><select id="sq">${opt({ '720p30': '720p 30 FPS', '1080p30': '1080p 30 FPS', '1080p60': '1080p 60 FPS', '1440p60': '1440p 60 FPS' }, C.quality)}</select></label>
@@ -4496,6 +5389,8 @@ function renderSettingsTab() {
     if (C.room) toast('Применится со следующего звонка');
   };
   $('#smt').onclick = () => (micTest ? stopMicTest() : startMicTest());
+  const pttHost = document.getElementById('ce-ptt-settings');
+  if (pttHost && callExtras) callExtras.renderPttSettings(pttHost);
   fillDevices();
 }
 

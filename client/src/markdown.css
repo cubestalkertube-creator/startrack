@@ -1,0 +1,171 @@
+/* Discord Markdown styling — uses Startrack CSS custom properties for all themes */
+
+.md-h1,
+.md-h2,
+.md-h3 {
+  color: var(--head);
+  font-weight: 700;
+  line-height: 1.28;
+  margin: 6px 0 3px;
+}
+.md-h1 { font-size: 1.4em; }
+.md-h2 { font-size: 1.22em; }
+.md-h3 { font-size: 1.06em; }
+
+.md-inline-code {
+  font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.875em;
+  background: var(--deep);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  color: var(--head);
+}
+
+.md-codeblock {
+  margin: 6px 0;
+  border-radius: 8px;
+  background: var(--deep);
+  border: 1px solid var(--line2);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.md-codeblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.md-codeblock-lang {
+  font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  font-weight: 600;
+}
+
+.md-copy-btn {
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--hover);
+  border: 1px solid var(--line);
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.md-copy-btn:hover {
+  background: var(--sel);
+  color: var(--head);
+}
+.md-copy-btn.copied {
+  background: var(--green);
+  border-color: var(--green);
+  color: #fff;
+}
+
+.md-codeblock pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.86em;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre;
+  tab-size: 2;
+}
+
+.md-quote {
+  margin: 4px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--muted);
+  color: var(--text);
+  opacity: 0.94;
+}
+
+.md-list {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+.md-list li {
+  margin: 2px 0;
+}
+
+.md-spoiler {
+  display: inline;
+  background: var(--deep);
+  border-radius: 4px;
+  padding: 0 3px;
+  cursor: pointer;
+  transition: background 0.18s;
+}
+.md-spoiler:hover {
+  background: var(--card-hi);
+}
+.md-spoiler-inner {
+  opacity: 0;
+  filter: blur(6px);
+  transition: opacity 0.18s, filter 0.18s;
+  user-select: none;
+}
+.md-spoiler.revealed {
+  background: var(--hover);
+  cursor: text;
+}
+.md-spoiler.revealed .md-spoiler-inner {
+  opacity: 1;
+  filter: none;
+  user-select: text;
+}
+
+.md-mention,
+.md-channel {
+  display: inline;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--head);
+  transition: background 0.14s, color 0.14s;
+  vertical-align: baseline;
+}
+.md-mention:hover,
+.md-channel:hover {
+  background: var(--accent);
+  color: #fff;
+}
+.md-mention.md-mention-self {
+  background: color-mix(in srgb, var(--yellow) 24%, transparent);
+  color: var(--head);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--yellow) 45%, transparent);
+}
+.md-mention.md-mention-self:hover {
+  background: color-mix(in srgb, var(--yellow) 38%, transparent);
+  color: var(--head);
+}
+
+.md-link {
+  color: #00a8fc;
+  text-decoration: none;
+  word-break: break-all;
+}
+.md-link:hover {
+  text-decoration: underline;
+}
+
+:root[data-theme="gradient"][data-theme-mode="light"] .md-link {
+  color: #006ce7;
+}
+:root[data-theme="gradient"][data-theme-mode="light"] .md-codeblock {
+  background: rgba(255, 255, 255, 0.72);
+}
+:root[data-theme="gradient"][data-theme-mode="light"] .md-inline-code {
+  background: rgba(0, 0, 0, 0.07);
+}

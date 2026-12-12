@@ -16,6 +16,13 @@ import { createSupportScreens } from './support-screens.js';
 import { initChatFeatures } from './chat-features.js';
 import { serveWeb } from './web.js';
 import { createYoutubeRelay } from './youtube-relay.js';
+import { PERMS } from './roles.js';
+import { initServers } from './servers.js';
+import { initInvites } from './invites.js';
+import { initSocial } from './social.js';
+import { initThreads } from './threads.js';
+import { initPolls } from './polls.js';
+import { initMessageExtras } from './message-extras.js';
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -80,6 +87,8 @@ addColumn('files', 'grp', 'INTEGER');
 addColumn('files', 'media', 'TEXT');
 addColumn('files', 'duration', 'REAL');
 addColumn('messages', 'reply', 'INTEGER');
+addColumn('messages', 'channel', 'TEXT');
+addColumn('messages', 'edited', 'INTEGER');
 db.exec('CREATE INDEX IF NOT EXISTS messages_grp ON messages (grp, id)');
 // профиль как в Discord: отображаемое имя, «обо мне», местоимения, свой статус («пузырь» у аватарки),
 // аватарка и баннер (файлы в DATA_DIR/avatars) или цвет баннера; status — выбранный онлайн-статус
@@ -155,7 +164,7 @@ const q = {
   history: db.prepare(`
     SELECT m.*, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file
-    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.id < ?
+    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.channel IS NULL AND m.id < ?
     ORDER BY m.id DESC LIMIT 50`),
   // в группе показываем и ник автора: он мог уже выйти из группы
   groupHistory: db.prepare(`
@@ -194,12 +203,14 @@ const q = {
   delGroupFiles: db.prepare('DELETE FROM files WHERE grp = ?'),
 };
 
-const msgOut = (m) => chatFeatures.decorate({
+const msgBase = (m) => chatFeatures.decorate({
   id: m.id, sender: m.sender, recipient: m.recipient, text: m.text, created: m.created,
-  file: m.file ? { id: m.file, name: m.fname, size: m.fsize, type: m.ftype, w: m.fw, h: m.fh, gif: m.fgif || null, media: m.fmedia || null, duration:m.fduration || null } : null,
+  edited: m.edited || null,
+  file: m.file ? { id: m.file, name: m.fname, size: m.fsize, type: m.ftype, w: m.fw, h: m.fh, gif: m.fgif || null, media: m.fmedia || null, duration: m.fduration || null } : null,
   reply: m.reply,
   ...(m.grp ? { grp: m.grp, kind: m.kind || null, sname: m.sname } : {}),
 });
+const msgOut = (m, uid = null) => messageExtras.decorate(msgBase(m), uid);
 
 // --- auth ---
 function hashPass(pass) {
@@ -478,7 +489,7 @@ function pushGroup(gid, event) {
 }
 function groupView(g) {
   return {
-    id: g.id, name: g.name, owner: g.owner, call: callUsers(g.id),
+    id: g.id, name: g.name, owner: g.owner, topic: g.topic || '', icon: g.icon || '', call: callUsers(g.id),
     members: q.members.all(g.id).map(pub),
   };
 }
@@ -491,7 +502,10 @@ function memberGroup(me, gid) {
 function groupMsg(gid, sender, text, kind = null, file = null, reply = null) {
   const created = Date.now();
   const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind);
-  const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, grp: gid, kind, sname: sender.username }, reply);
+  const msg = messageExtras.decorate(
+    chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, grp: gid, kind, sname: sender.username }, reply),
+    sender.id
+  );
   pushGroup(gid, { type: 'message', msg });
   if (!kind) typing.stop(sender.id, typingTarget(sender.id, 0, gid));
   return msg;
@@ -566,10 +580,90 @@ function userFacts(id) {
     gameOf(id) && `Сейчас играет в ${gameOf(id).name}`,
   ].filter(Boolean);
 }
-const apps = initApps(db);
+const apps = initApps(db, { directory: path.join(DATA_DIR, 'apps'), secret: SECRET, minFree: MIN_FREE });
 const verity = initVerity(db, { addColumn, push, userFacts, apps });
 const chatFeatures = initChatFeatures({ db, q, isFriend, isMember, memberIds, push, pushGroup, filesDir: FILES_DIR, postFile, verify });
 const youtubeRelay = createYoutubeRelay({ verify });
+const servers = initServers({
+  db,
+  push,
+  pub,
+  decorateMsg: (m) => messageExtras.decorate(m),
+  onKickVoice: (room, uid) => lk.removeParticipant(room, String(uid)).catch(() => {}),
+});
+const qChannelServer = db.prepare('SELECT server_id FROM server_channels WHERE id = ?');
+const pushChannel = (channelId, event) => {
+  const row = qChannelServer.get(String(channelId || ''));
+  if (row) servers.pushServer(row.server_id, event);
+};
+const canInChannel = (channelId, uid, permName) => {
+  const row = qChannelServer.get(String(channelId || ''));
+  if (!row) return false;
+  const bit = typeof permName === 'number' ? permName : PERMS[permName];
+  return servers.roles.can(row.server_id, uid, bit);
+};
+const invites = initInvites({
+  db,
+  servers,
+  roles: servers.roles,
+  push,
+  pushGroup,
+  isGroupMember: isMember,
+  getGroup: (gid) => q.group.get(gid),
+  addGroupMember: (gid, uid) => q.addMember.run(gid, uid, Date.now()),
+  groupView,
+  maxGroup: MAX_GROUP,
+});
+const social = initSocial({
+  db,
+  isMember,
+  canAccessChannel: servers.canAccessChannel,
+  pushGroup,
+});
+const threads = initThreads({
+  db,
+  isMember,
+  canAccessChannel: servers.canAccessChannel,
+  canInChannel,
+  pushGroup,
+  pushChannel,
+});
+const polls = initPolls({
+  db,
+  isFriend,
+  isMember,
+  canAccessChannel: servers.canAccessChannel,
+  push,
+  pushGroup,
+  pushChannel,
+  isBlocked: social.isBlocked,
+});
+const messageExtras = initMessageExtras({
+  db,
+  isFriend,
+  isMember,
+  push,
+  pushGroup,
+  pushChannel,
+  canAccessChannel: servers.canAccessChannel,
+  canInChannel,
+  getPollByMessage: polls.getPollByMessage,
+  getPollsByMessages: polls.getPollsByMessages,
+  getThreadMetaByMessages: threads.getThreadMetaByMessages,
+  isBlocked: social.isBlocked,
+});
+const routeModules = [servers, servers.roles, invites, social, threads, polls, messageExtras];
+function resolveHandler(method, pathname) {
+  const direct = routes[`${method} ${pathname}`];
+  if (direct) return direct;
+  for (const mod of routeModules) {
+    const m = mod.match(method, pathname);
+    if (!m) continue;
+    if (typeof m === 'function') return m;
+    if (typeof m.handler === 'function') return (me, body, url) => m.handler(me, body, url, m.params);
+  }
+  return null;
+}
 
 // --- http ---
 const routes = {
@@ -640,6 +734,7 @@ const routes = {
     const t = q.userByName.get(String(b.username || '').trim());
     if (!t) throw [404, 'Пользователь не найден'];
     if (t.id === me.id) throw [400, 'Нельзя добавить себя'];
+    if (social.isBlocked(me.id, t.id)) throw [403, 'Пользователь заблокирован'];
     const r = q.rel.get(me.id, t.id, t.id, me.id);
     if (r?.status === 'accepted') throw [409, 'Уже в друзьях'];
     if (r && r.a === t.id) q.acceptRel.run(t.id, me.id); // встречная заявка = принять
@@ -648,8 +743,10 @@ const routes = {
     return friendsView(me.id);
   },
   'POST /api/friends/accept': async (me, b) => {
-    q.acceptRel.run(Number(b.userId), me.id);
-    push(Number(b.userId), { type: 'friends' });
+    const uid = Number(b.userId);
+    if (social.isBlocked(me.id, uid)) throw [403, 'Пользователь заблокирован'];
+    q.acceptRel.run(uid, me.id);
+    push(uid, { type: 'friends' });
     return friendsView(me.id);
   },
   'POST /api/friends/remove': async (me, b) => {
@@ -661,17 +758,21 @@ const routes = {
   'GET /api/dm/messages': async (me, _b, url) => {
     const peer = Number(url.searchParams.get('peer'));
     const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
-    return q.history.all(me.id, peer, peer, me.id, before).reverse().map(msgOut);
+    return messageExtras.decorateMany(q.history.all(me.id, peer, peer, me.id, before).reverse().map(msgBase), me.id);
   },
   'POST /api/dm/messages': async (me, b) => {
     const peer = Number(b.peer);
     const text = String(b.text || '').trim().slice(0, 4000);
     if (!text) throw [400, 'Пустое сообщение'];
     if (!isFriend(me.id, peer)) throw [403, 'Писать можно только друзьям'];
+    if (social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
     const reply = chatFeatures.validateReply(me, peer, 0, b.reply);
     const created = Date.now();
     const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null);
-    const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null }, reply);
+    const msg = messageExtras.decorate(
+      chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null }, reply),
+      me.id
+    );
     push(peer, { type: 'message', msg });
     push(me.id, { type: 'message', msg });
     typing.stop(me.id, typingTarget(me.id, peer));
@@ -752,7 +853,7 @@ const routes = {
   'GET /api/group/messages': async (me, _b, url) => {
     const g = memberGroup(me, url.searchParams.get('group'));
     const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
-    return q.groupHistory.all(g.id, before).reverse().map(msgOut);
+    return messageExtras.decorateMany(q.groupHistory.all(g.id, before).reverse().map(msgBase), me.id);
   },
   'POST /api/group/messages': async (me, b) => {
     const g = memberGroup(me, b.group);
@@ -839,32 +940,46 @@ const routes = {
   'POST /api/support/screen/start': (me, b) => supportScreens.start(me.id, String(b.request || '')),
   'POST /api/support/screen/frame': (me, b) => supportScreens.frame(me.id, b),
   'POST /api/support/screen/stop': (me, b) => supportScreens.finish(me.id, b),
-  // Токен в LiveKit-комнату звонка с другом или в группе
+  // Токен в LiveKit-комнату звонка с другом, в группе или в голосовом канале сервера
   'GET /api/call/status': async (me, _b, url) => {
     const peer = Number(url.searchParams.get('peer'));
     if (!isFriend(me.id, peer)) throw [403, 'Звонить можно только друзьям'];
+    if (social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
     return { users: dcalls.users(me.id, peer) };
   },
-  'POST /api/call/token': async (me, b) => {
-    let room;
-    if (b.group) room = groupRoom(memberGroup(me, b.group).id);
-    else {
-      const peer = Number(b.peer);
-      if (!isFriend(me.id, peer)) throw [403, 'Звонить можно только друзьям'];
-      room = roomFor(me.id, peer);
-    }
-    const at = new AccessToken(LK_KEY, LK_SECRET, { identity: String(me.id), name: me.username, ttl: '1m' });
-    at.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true,
-      canPublishSources: sourceIds(!!me.voice_muted) });
-    return { url: LK_URL, token: await at.toJwt(), room };
-  },
+  'POST /api/call/token': async (me, b) => issueCallToken(me, b),
+  'POST /api/livekit/token': async (me, b) => issueCallToken(me, b),
 };
+
+async function issueCallToken(me, b) {
+  let room;
+  if (b.channel) {
+    const channelId = String(b.channel).replace(/^ch_/, '');
+    if (!servers.canAccessChannel(channelId, me.id)) throw [403, 'Нет доступа к голосовому каналу'];
+    room = `ch_${channelId}`;
+  } else if (typeof b.room === 'string' && b.room.startsWith('ch_')) {
+    const channelId = b.room.slice(3);
+    if (!servers.canAccessChannel(channelId, me.id)) throw [403, 'Нет доступа к голосовому каналу'];
+    room = `ch_${channelId}`;
+  } else if (b.group) room = groupRoom(memberGroup(me, b.group).id);
+  else {
+    const peer = Number(b.peer);
+    if (!isFriend(me.id, peer)) throw [403, 'Звонить можно только друзьям'];
+    if (social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
+    room = roomFor(me.id, peer);
+  }
+  const at = new AccessToken(LK_KEY, LK_SECRET, { identity: String(me.id), name: me.username, ttl: '1m' });
+  at.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true,
+    canPublishSources: sourceIds(!!me.voice_muted) });
+  return { url: LK_URL, token: await at.toJwt(), room };
+}
 
 const bearer = (req) => (req.headers.authorization || '').replace('Bearer ', '');
 
 function fileTarget(me, gid, peer) {
   if (gid && !isMember(gid, me.id)) throw [404, 'Группа не найдена'];
   if (!gid && !isFriend(me.id, peer)) throw [403, 'Отправлять файлы можно только друзьям'];
+  if (!gid && social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
 }
 // Сообщение с уже сохранённым на диске вложением meta — в личку или в группу
 function postFile(me, peer, gid, meta, reply = null) {
@@ -872,7 +987,10 @@ function postFile(me, peer, gid, meta, reply = null) {
   if (gid) return groupMsg(gid, me, '', null, meta, reply);
   const created = Date.now();
   const { lastInsertRowid } = q.addMsg.run(me.id, peer, '', created, meta.id, null, null);
-  const msg = chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text: '', created, file: meta }, reply);
+  const msg = messageExtras.decorate(
+    chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text: '', created, file: meta }, reply),
+    me.id
+  );
   push(peer, { type: 'message', msg });
   push(me.id, { type: 'message', msg });
   return msg;
@@ -1062,6 +1180,7 @@ function downloadFile(req, res, url, id, send) {
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range');
   res.setHeader('Access-Control-Expose-Headers', 'X-Ringtone-Version, Content-Range');
   if (req.method === 'OPTIONS') return res.end();
@@ -1071,6 +1190,16 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   };
   if (url.pathname === '/health') return send(200, { ok: true });
+  if (url.pathname.startsWith('/api/apps/')) {
+    try {
+      if (await apps.raw(req, res, url, send, () => verify(bearer(req)))) return;
+    } catch (error) {
+      if (res.destroyed || res.headersSent) return;
+      if (Array.isArray(error)) return send(error[0], { error: error[1] });
+      console.error(error);
+      return send(500, { error: 'Не удалось обработать приложение' });
+    }
+  }
   if (await youtubeRelay.handle(req, res, url, send)) return;
   if (serveWeb(req, res, url)) return;
   try { if (await chatFeatures.raw(req, res, url, send)) return; } catch(e) { console.error(e); return send(500,{error:'Не удалось обработать стикер'}); }
@@ -1107,13 +1236,13 @@ const server = http.createServer(async (req, res) => {
   if (sound && req.method === 'GET') return sendImage(res, SOUNDS_DIR, sound, send);
   const fileId = /^\/api\/files\/([0-9a-f]{32})$/.exec(url.pathname)?.[1];
   if (fileId && req.method === 'GET') return downloadFile(req, res, url, fileId, send);
-  const handler = routes[`${req.method} ${url.pathname}`];
+  const handler = resolveHandler(req.method, url.pathname);
   if (!handler) return send(404, { error: 'Not found' });
   try {
     let body = {};
-    if (req.method === 'POST') {
+    if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' || req.method === 'DELETE') {
       // Верити принимает картинки, аудио и видео прямо в JSON — ему лимит побольше
-      const max = url.pathname.startsWith('/api/verity') ? 60e6 : url.pathname.startsWith('/api/apps/') ? 1_100_000 : url.pathname === '/api/support/screen/frame' ? 710000 : 1e5;
+      const max = url.pathname.startsWith('/api/verity') ? 60e6 : url.pathname === '/api/apps/save' ? 1_100_000 : url.pathname === '/api/support/screen/frame' ? 710000 : 1e5;
       const chunks = [];
       let n = 0;
       for await (const chunk of req) {
@@ -1122,7 +1251,9 @@ const server = http.createServer(async (req, res) => {
         chunks.push(chunk);
       }
       const raw = Buffer.concat(chunks).toString('utf8');
-      body = raw ? JSON.parse(raw) : {};
+      if (raw) {
+        try { body = JSON.parse(raw); } catch { throw [400, 'Неверный JSON']; }
+      }
     }
     const open = url.pathname === '/api/register' || url.pathname === '/api/login';
     const me = open ? null : verify(bearer(req));
@@ -1222,8 +1353,27 @@ wss.on('connection', (ws, req) => {
     if (!m || typeof m !== 'object') return;
     if (m.type === 'typing') {
       const gid = Number(m.group) || 0, peer = Number(m.peer) || 0;
-      if (typeof m.active !== 'boolean' || (gid ? !isMember(gid, me.id) : !isFriend(me.id, peer))) return;
+      if (typeof m.active !== 'boolean' || (gid ? !isMember(gid, me.id) : !isFriend(me.id, peer) || social.isBlocked(me.id, peer))) return;
       return typing.set(ws, typingTarget(me.id, peer, gid), m.active);
+    }
+    // Голосовые каналы серверов: вход, обновление состояния (muted/deafened/video/screen), выход
+    if (m.type === 'voice_join' || m.type === 'voice_state') {
+      const channelId = String(m.channelId || m.channel || '').replace(/^ch_/, '');
+      if (!channelId) return;
+      try {
+        servers.setVoiceState(channelId, me.id, {
+          muted: !!m.muted, deafened: !!m.deafened, video: !!m.video, screen: !!m.screen,
+        });
+        ws.voiceChannel = channelId;
+      } catch {}
+      return;
+    }
+    if (m.type === 'voice_leave') {
+      const channelId = String(m.channelId || m.channel || ws.voiceChannel || '').replace(/^ch_/, '');
+      ws.voiceChannel = null;
+      if (channelId) servers.setVoiceState(channelId, me.id, null);
+      else servers.dropVoiceUser(me.id);
+      return;
     }
     // клиент давно не трогали (или снова трогают) — «в сети» сам становится «неактивен»
     if (m.type === 'afk') {
@@ -1233,7 +1383,7 @@ wss.on('connection', (ws, req) => {
     if (typeof m.type === 'string' && m.type.startsWith('party')) return onParty(ws, me, m);
     if (m.type === 'dcall_join' || m.type === 'dcall_leave') {
       const peer = Number(m.peer);
-      if (!isFriend(me.id, peer)) return;
+      if (!isFriend(me.id, peer) || social.isBlocked(me.id, peer)) return;
       if (m.type === 'dcall_join') dcalls.join(ws, peer);
       else dcalls.leave(ws);
       return;
@@ -1258,7 +1408,7 @@ wss.on('connection', (ws, req) => {
       return;
     }
     const to = Number(m.to);
-    if (!['call_invite', 'call_accept', 'call_decline', 'call_end'].includes(m.type) || !isFriend(me.id, to)) return;
+    if (!['call_invite', 'call_accept', 'call_decline', 'call_end'].includes(m.type) || !isFriend(me.id, to) || social.isBlocked(me.id, to)) return;
     if (m.type === 'call_end') dcalls.leave(ws);
     if (m.type === 'call_invite' && dcalls.users(me.id, to).includes(to)) {
       return push(me.id, { type: 'call_accept', from: { id: to, username: q.userById.get(to).username } });
@@ -1272,9 +1422,18 @@ wss.on('connection', (ws, req) => {
     dcalls.leave(ws);
     setGcall(ws, 0);
     partyLeave(ws);
+    const prevVoice = ws.voiceChannel || null;
+    ws.voiceChannel = null;
     const set = sockets.get(me.id);
     set?.delete(ws);
-    if (set && set.size === 0) { sockets.delete(me.id); supportScreens.stop(me.id); }
+    if (prevVoice && ![...(set || [])].some((other) => other.voiceChannel === prevVoice)) {
+      servers.setVoiceState(prevVoice, me.id, null);
+    }
+    if (set && set.size === 0) {
+      sockets.delete(me.id);
+      supportScreens.stop(me.id);
+      servers.dropVoiceUser(me.id);
+    }
     q.seen.run(Date.now(), me.id);
     announce(me.id); // закрылось «активное» окно — остальные могут быть неактивны
     announceGame(me.id);
@@ -1359,6 +1518,7 @@ function userCard(u) {
 // получит отказ, на первом же запросе — 401 и экран входа
 function dropSessions(uid) {
   for (const ws of sockets.get(uid) || []) ws.close(4001, 'unauthorized');
+  servers.dropVoiceUser(uid);
   for (const g of q.groupsOf.all(uid)) lk.removeParticipant(groupRoom(g.id), String(uid)).catch(() => {});
   for (const f of friendIds(uid)) lk.removeParticipant(roomFor(uid, f), String(uid)).catch(() => {});
 }
@@ -1370,6 +1530,7 @@ function deleteUser(u) {
   const files = qa.userFiles.all(u.id, u.id).map((f) => f.id);
   const gifs = qa.userGifs.all(u.id).map((g) => g.hash);
   const sounds = q.soundsOf.all(u.id).map((s) => s.file);
+  let appFiles;
   dropSessions(u.id);
   db.exec('BEGIN');
   try {
@@ -1378,7 +1539,7 @@ function deleteUser(u) {
     qa.delUserGifs.run(u.id);
     qa.delUserSounds.run(u.id);
     verity.drop(u.id);
-    apps.drop(u.id);
+    appFiles = apps.drop(u.id);
     qa.delUserRels.run(u.id, u.id);
     for (const g of groups) {
       q.delMember.run(g.id, u.id);
@@ -1400,6 +1561,7 @@ function deleteUser(u) {
     throw e;
   }
   for (const id of files) fs.rmSync(path.join(FILES_DIR, id), { force: true });
+  for (const { file } of appFiles) apps.removeFile(file);
   for (const h of gifs) if (!q.gifUsers.get(h).n) fs.rmSync(gifPath(h), { force: true });
   for (const f of sounds) fs.rmSync(path.join(SOUNDS_DIR, f), { force: true });
   for (const f of [u.avatar, u.banner]) if (f) fs.rmSync(path.join(AVATARS_DIR, f), { force: true });
@@ -1447,7 +1609,7 @@ const PASS_CHARS = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const tempPass = () => Array.from({ length: 12 }, () => PASS_CHARS[crypto.randomInt(PASS_CHARS.length)]).join('');
 
 const sourceIds = (muted) => [TrackSource.CAMERA, ...(muted ? [] : [TrackSource.MICROPHONE]), TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO];
-const managedRoom = (name) => /^(dm_\d+_\d+|grp_\d+)$/.test(name);
+const managedRoom = (name) => /^(dm_\d+_\d+|grp_\d+|ch_[A-Za-z0-9_-]+)$/.test(name);
 async function liveCalls(uid) {
   const rooms = (await lk.listRooms()).filter((r) => managedRoom(r.name));
   const calls = await Promise.all(rooms.map(async (r) => {
