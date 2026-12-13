@@ -20,7 +20,7 @@ import { appCard, appCommand, fillAppCards, initApps, openApp, openApps, resetAp
 import { audioPlayer, bindAudio, initMedia } from './media';
 import { createSupportScreen } from './support-screen';
 import { initChatTools, resetChatTools, stopComposerTools, replyId, clearReply, replyMarkup, messageTools, receiptMarkup, bindComposerTools, bindMessageTools, observeMessages, loadReads, readEvent } from './chat-tools';
-import { applyAudioGain, disconnectAudioGain } from './voice-gain';
+import { applyAudioGain, disconnectAudioGain, setAudioGainSink } from './voice-gain';
 
 // offline — так другие видят «невидимку»
 type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
@@ -3841,7 +3841,7 @@ function setDeaf(deaf: boolean) {
   sfx(deaf ? 'deafen' : 'undeafen');
   if (deaf) stopSounds();
   callW.deafen(deaf);
-  document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => (a.muted = C.deaf));
+  applyVolumes();
   C.room?.localParticipant.setMicrophoneEnabled(!deaf && !C.selfMute && !S.me?.voiceMuted).then(renderCall, () => {});
   renderCall();
 }
@@ -3937,6 +3937,7 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
     publishDefaults: { dtx: true, red: true, audioPreset: { ...AudioPresets.music, priority: 'high' } },
   });
   C.room = room;
+  setAudioGainSink(C.outId);
   void room.startAudio().catch(()=>{});
   C.tcp = relay;
   C.brCap = 0;
@@ -4411,11 +4412,16 @@ function renderVoicebar() {
     </div>`;
 }
 
-// Громкость участника (голос) и его демонстрации — своя у каждого слушателя, 0..1
+// Громкость участника (голос) и его демонстрации — своя у каждого слушателя, 0..2 (до 200%, как в Discord)
 const volKey = (id: string, stream: boolean) => (stream ? 'svol:' : 'uvol:') + id;
-const userVol = (id: string, stream = false) => Math.max(0,Math.min(stream?1:2,Number(store.get(volKey(id, stream)) ?? 1)||0));
+const userVol = (id: string, stream = false) => {
+  const raw = store.get(volKey(id, stream));
+  if (raw === null || raw === '') return 1;
+  const n = Number(raw);
+  return Math.max(0, Math.min(2, Number.isFinite(n) ? n : 1));
+};
 function applyVolumes() {
-  document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => applyAudioGain(a,C.vol * userVol(a.dataset.uid!, a.dataset.src === 'stream')));
+  document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach((a) => applyAudioGain(a, C.vol * userVol(a.dataset.uid!, a.dataset.src === 'stream'), C.deaf));
 }
 function clearCallAudio(){document.querySelectorAll<HTMLAudioElement>('#audio audio').forEach(el=>{disconnectAudioGain(el);el.srcObject=null;el.remove();});}
 
@@ -4436,7 +4442,7 @@ function syncAudio(room: Room) {
     el.dataset.src = stream ? 'stream' : 'voice';
     el.muted = C.deaf;
     box.appendChild(el);
-    applyAudioGain(el,C.vol * userVol(uid, stream));
+    applyAudioGain(el, C.vol * userVol(uid, stream), C.deaf);
   }
 }
 
@@ -4626,7 +4632,7 @@ function openTileMenu(tile: HTMLElement, x: number, y: number) {
   }
   html += item('focus', C.focus === key ? 'fsExit' : 'fs', C.focus === key ? 'Свернуть' : 'Развернуть') + item('fs', 'fs', 'Во весь экран');
   if (volId) html = `<label class="tm-vol"><span>${volStream ? 'Громкость демонстрации' : 'Громкость пользователя'}<b></b></span>
-    <input type="range" min="0" max="${volStream?100:200}" value="${Math.round(userVol(volId, volStream) * 100)}"></label><div class="pm-sep"></div>` + html;
+    <input type="range" min="0" max="200" value="${Math.round(userVol(volId, volStream) * 100)}"></label><div class="pm-sep"></div>` + html;
   el.innerHTML = html;
   (document.fullscreenElement ?? document.body).append(el);
   el.style.left = Math.max(8, Math.min(x, innerWidth - el.offsetWidth - 8)) + 'px';
@@ -4636,6 +4642,7 @@ function openTileMenu(tile: HTMLElement, x: number, y: number) {
     const show = () => ($('.tm-vol b', el).textContent = range.value + '%');
     show();
     range.oninput = () => { store.set(volKey(volId, volStream), String(Number(range.value) / 100)); applyVolumes(); show(); };
+    range.ondblclick = () => { range.value = '100'; store.set(volKey(volId, volStream), '1'); applyVolumes(); show(); };
   }
   el.onclick = (e) => {
     const b = (e.target as HTMLElement).closest<HTMLElement>('[data-m]');
@@ -6039,7 +6046,7 @@ async function fillDevices() {
     el.onchange = () => {
       C[key] = el.value;
       store.set(key, el.value);
-      if (key === 'outId') setSfxOutput(el.value);
+      if (key === 'outId') { setSfxOutput(el.value); setAudioGainSink(el.value); }
       C.room?.switchActiveDevice(kind, el.value).catch(() => toast('Не удалось переключить устройство'));
       if (micTest) { stopMicTest(); startMicTest(); }
     };
