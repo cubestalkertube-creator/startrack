@@ -1,0 +1,463 @@
+/* Topbar compact search input, filter chips & slide-over Search Results panel */
+
+.srch-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.srch-box {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  width: 170px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--deep);
+  border: 1px solid var(--line);
+  color: var(--text);
+  transition: width 0.18s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.srch-box:focus-within,
+.srch-box.has-value {
+  width: 248px;
+  border-color: var(--accent);
+}
+
+.srch-ic {
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.srch-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  outline: none;
+}
+
+.srch-input::placeholder {
+  color: var(--faint);
+}
+
+.srch-clear {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  flex: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.srch-clear:hover {
+  background: var(--hover);
+  color: var(--head);
+}
+
+/* Interactive filter helper dropdown */
+.srch-dropdown {
+  position: fixed;
+  z-index: 43;
+  width: 296px;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px 12px;
+  border-radius: 10px;
+  background: var(--pop);
+  border: 1px solid var(--line2);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: srch-pop-in 0.12s ease-out;
+}
+
+@keyframes srch-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.srch-dd-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.srch-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.srch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.srch-chip:hover {
+  background: var(--card-hi);
+  border-color: var(--line2);
+  color: var(--head);
+}
+
+.srch-chip.on {
+  background: color-mix(in srgb, var(--accent) 22%, var(--card));
+  border-color: var(--accent);
+  color: var(--head);
+}
+
+.srch-dd-hint {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* Slide-over Search Results side-panel */
+.srch-panel {
+  position: fixed;
+  top: 48px;
+  right: 0;
+  bottom: 0;
+  z-index: 36;
+  width: min(400px, 100vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--base);
+  border-left: 1px solid var(--line2);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.4);
+  transform: translateX(100%);
+  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  pointer-events: none;
+}
+
+.srch-panel.open {
+  transform: translateX(0);
+  pointer-events: auto;
+}
+
+/* Inline mode when mounted inside .body flex container */
+.srch-panel.inline {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  z-index: 4;
+  width: 360px;
+  flex: none;
+  box-shadow: none;
+  transform: none;
+  pointer-events: auto;
+}
+
+.srch-panel.inline:not(.open) {
+  display: none;
+}
+
+.srch-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--pop);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.srch-panel-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--head);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.srch-hits-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--card);
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.srch-panel-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--base);
+  flex: none;
+}
+
+.srch-panel-filters:empty {
+  display: none;
+}
+
+.srch-active-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 22%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--head);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.srch-active-tag button {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.srch-active-tag button:hover {
+  color: var(--head);
+}
+
+.srch-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.srch-card {
+  position: relative;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.srch-card:hover {
+  background: var(--card-hi);
+  border-color: var(--line2);
+}
+
+.srch-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.srch-card-av {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+}
+
+.srch-card-av img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.srch-card-author {
+  color: var(--head);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.srch-card-time {
+  color: var(--faint);
+  font-size: 11px;
+  flex: none;
+}
+
+.srch-jump {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 5px;
+  background: var(--base);
+  border: 1px solid var(--line2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  flex: none;
+  opacity: 0.85;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.srch-card:hover .srch-jump,
+.srch-jump:focus-visible {
+  opacity: 1;
+}
+
+.srch-jump:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.srch-card-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.srch-hl {
+  background: color-mix(in srgb, var(--yellow, #f0b232) 32%, transparent);
+  color: var(--head);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+.srch-card-att {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--base);
+  color: var(--muted);
+  font-size: 12px;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.srch-state {
+  margin: auto;
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+}
+
+.srch-state svg {
+  opacity: 0.45;
+  color: var(--faint);
+}
+
+.srch-more {
+  width: 100%;
+  height: 34px;
+  margin-top: 4px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid var(--line2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background 0.12s ease;
+}
+
+.srch-more:hover:not(:disabled) {
+  background: var(--card-hi);
+  color: var(--head);
+}
+
+.srch-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Jump flash animation */
+.srch-jump-flash {
+  animation: srch-flash 1.25s ease-out;
+}
+
+@keyframes srch-flash {
+  0% { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+  100% { background: transparent; }
+}
+
+/* Vice City & light theme polish */
+:root[data-theme="vice-city"] .srch-box:focus-within,
+:root[data-theme="vice-city"] .srch-box.has-value {
+  border-color: var(--vice-pink, var(--accent));
+}
+
+:root[data-theme="vice-city"] .srch-hl {
+  background: color-mix(in srgb, var(--vice-peach, #ffc18a) 35%, transparent);
+}
+
+@media (max-width: 720px) {
+  .srch-box {
+    width: 120px;
+  }
+  .srch-box:focus-within,
+  .srch-box.has-value {
+    width: 170px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .srch-box,
+  .srch-panel,
+  .srch-dropdown,
+  .srch-jump-flash {
+    transition: none;
+    animation: none;
+  }
+}

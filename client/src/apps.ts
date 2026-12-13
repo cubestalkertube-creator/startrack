@@ -1,6 +1,8 @@
-type App = { id: string; owner: number; name: string; slug: string; description: string; published: number; html?: string; updated: number };
+type App = { id: string; owner: number; name: string; slug: string; description: string; published: number; document: string; updated: number };
 type Opts = {
   api(path: string, body?: unknown): Promise<any>;
+  server(): string;
+  token(): string;
   esc(s: string): string;
   ic(name: string, size?: number): string;
   toast(s: string): void;
@@ -25,17 +27,55 @@ const pending = new Map<string, Promise<App>>();
 function fetchApp(slug: string) {
   let promise = pending.get(slug);
   if (!promise) {
-    promise = O.api('/api/apps/get?id=' + encodeURIComponent(slug)).finally(() => pending.delete(slug));
+    promise = O.api('/api/apps/view?id=' + encodeURIComponent(slug)).finally(() => pending.delete(slug));
     pending.set(slug, promise!);
   }
   return promise!;
 }
-function appFrame(a: App) {
-  const frame = document.createElement('iframe');
-  frame.title = a.name; frame.setAttribute('sandbox', 'allow-scripts');
-  frame.setAttribute('allow', "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'");
-  frame.referrerPolicy = 'no-referrer'; frame.srcdoc = appDocument(a.html || '');
-  return frame;
+class AppStage extends HTMLElement {
+  private frame = document.createElement('iframe');
+  private width = 1280;
+  private height = 720;
+  private resizeObserver = new ResizeObserver(() => this.fit());
+  private fit() {
+    const scale = Math.min(this.clientWidth / this.width, this.clientHeight / this.height);
+    this.frame.style.width = this.width + 'px';
+    this.frame.style.height = this.height + 'px';
+    this.frame.style.transform = `translate(-50%, -50%) scale(${scale})`;
+  }
+  private receiveSize = (event: MessageEvent) => {
+    if (event.source !== this.frame.contentWindow || event.origin !== 'null') return;
+    const { type, width, height } = event.data ?? {};
+    if (type !== 'startrack-app-viewport' ||
+        !Number.isInteger(width) || !Number.isInteger(height) ||
+        width < 1 || height < 1 || width > 16384 || height > 16384) return;
+    this.width = width;
+    this.height = height;
+    this.fit();
+  };
+  show(app: App) {
+    this.frame.title = app.name;
+    this.frame.setAttribute('sandbox', 'allow-scripts');
+    this.frame.setAttribute('allow', "autoplay *; camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'");
+    this.frame.referrerPolicy = 'no-referrer';
+    this.frame.src = O.server() + app.document;
+    this.append(this.frame);
+  }
+  connectedCallback() {
+    this.fit();
+    this.resizeObserver.observe(this);
+    window.addEventListener('message', this.receiveSize);
+  }
+  disconnectedCallback() {
+    this.resizeObserver.disconnect();
+    window.removeEventListener('message', this.receiveSize);
+  }
+}
+customElements.define('startrack-app-stage', AppStage);
+function appFrame(app: App) {
+  const stage = new AppStage();
+  stage.show(app);
+  return stage;
 }
 export function fillAppCards(box: HTMLElement) {
   box.querySelectorAll<HTMLElement>('.chat-app-card').forEach(async (card) => {
@@ -57,11 +97,6 @@ export function fillAppCards(box: HTMLElement) {
   });
 }
 
-// Opaque-origin sandbox: no same-origin, native IPC, forms, popups or parent navigation.
-// The first CSP is enforced for the lifetime of the document, even if app JS removes its tag.
-export function appDocument(html: string) {
-  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{color-scheme:dark}body{margin:0}</style>` + html.replace(/<!doctype[^>]*>/gi, '');
-}
 function room() {
   document.getElementById('lkfloat')?.classList.add('folded');
   document.querySelector('.main')?.classList.add('apps-open');
@@ -90,7 +125,7 @@ export async function openApps() {
     const { apps } = await O.api('/api/apps');
     if (seq !== request || !box.isConnected) return;
     box.innerHTML = heading('Мои приложения', 'Черновики видны тебе. Опубликованные приложения доступны по команде.', '<button class="btn sm sec" data-app-action="import">Загрузить HTML</button>')
-      + `<div class="apps-content"><div class="apps-grid">${(apps as App[]).map((a) => `<article class="app-library-card"><span class="app-status ${a.published ? 'published' : ''}">${a.published ? 'Опубликовано' : 'Черновик'}</span><h3>${O.esc(a.name)}</h3><p>${O.esc(a.description || 'HTML-приложение')}</p><code>/app ${O.esc(a.slug)}</code><div><button class="btn sm ${a.published ? 'sec' : ''}" data-app-action="open" data-id="${a.id}">${a.published ? 'Открыть' : 'Предпросмотр'}</button>${a.published ? `<button class="btn sm" data-app-action="share" data-slug="${O.esc(a.slug)}">В чат</button>` : ''}<button class="ibtn" data-app-action="delete" data-id="${a.id}" title="Удалить">${O.ic('trash', 16)}</button></div></article>`).join('') || '<div class="apps-empty"><h3>Твои идеи станут приложениями</h3><p>Попроси помощника: «Создай HTML-игру змейка». Здесь появится черновик с предпросмотром и кнопкой публикации.</p><p>Или загрузи свой самодостаточный HTML-файл до 1 МБ.</p></div>'}</div></div>`;
+      + `<div class="apps-content"><div class="apps-grid">${(apps as App[]).map((a) => `<article class="app-library-card"><span class="app-status ${a.published ? 'published' : ''}">${a.published ? 'Опубликовано' : 'Черновик'}</span><h3>${O.esc(a.name)}</h3><p>${O.esc(a.description || 'HTML-приложение')}</p><code>/app ${O.esc(a.slug)}</code><div><button class="btn sm ${a.published ? 'sec' : ''}" data-app-action="open" data-id="${a.id}">${a.published ? 'Открыть' : 'Предпросмотр'}</button>${a.published ? `<button class="btn sm" data-app-action="share" data-slug="${O.esc(a.slug)}">В чат</button>` : ''}<button class="ibtn" data-app-action="delete" data-id="${a.id}" title="Удалить">${O.ic('trash', 16)}</button></div></article>`).join('') || '<div class="apps-empty"><h3>Твои идеи станут приложениями</h3><p>Попроси помощника: «Создай HTML-игру змейка». Здесь появится черновик с предпросмотром и кнопкой публикации.</p><p>Или загрузи свой самодостаточный HTML-файл.</p></div>'}</div></div>`;
   } catch (err) {
     if (seq === request) box.innerHTML = heading('Мои приложения', 'Startrack') + `<div class="apps-content"><p>Не удалось загрузить приложения: ${O.esc((err as Error).message)}</p><button class="btn sm sec" data-app-action="library">Повторить</button></div>`;
   }
@@ -99,7 +134,7 @@ export async function openApp(id: string) {
   const seq = ++request, box = room();
   box.innerHTML = heading('Приложение', 'Загружаю…') + '<div class="apps-content muted">Открываю приложение…</div>';
   try {
-    const a: App = await O.api('/api/apps/get?id=' + encodeURIComponent(id));
+    const a: App = await O.api('/api/apps/view?id=' + encodeURIComponent(id));
     if (seq !== request || !box.isConnected) return;
     selected = a;
     box.innerHTML = heading(a.name, a.published ? `/app ${a.slug}` : 'Предпросмотр · видно только тебе',
@@ -112,10 +147,19 @@ export async function openApp(id: string) {
     if (seq === request) box.innerHTML = heading('Приложение недоступно', 'Startrack') + `<div class="apps-content"><p>${O.esc((err as Error).message)}</p><button class="btn sm sec" data-app-action="library">Мои приложения</button></div>`;
   }
 }
-export async function saveHtmlApp(html: string, name = 'Новое приложение') {
-  const a = await O.api('/api/apps/save', { name, html });
+async function uploadHtmlApp(html: Blob, name: string) {
+  const r = await fetch(O.server() + '/api/apps/upload?name=' + encodeURIComponent(name), {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + O.token(), 'Content-Type': 'text/html; charset=utf-8' },
+    body: html,
+  });
+  const a = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(a.error || 'Ошибка загрузки: HTTP ' + r.status);
   O.toast('Черновик сохранён в «Мои приложения»');
   await openApp(a.id);
+}
+export async function saveHtmlApp(html: string, name = 'Новое приложение') {
+  await uploadHtmlApp(new Blob([html], { type: 'text/html' }), name);
 }
 async function action(b: HTMLElement) {
   switch (b.dataset.appAction) {
@@ -143,8 +187,9 @@ async function action(b: HTMLElement) {
       const file = document.createElement('input'); file.type = 'file'; file.accept = '.html,.htm,text/html';
       file.onchange = async () => {
         const f = file.files?.[0]; if (!f) return;
-        if (f.size > 1_000_000) return O.toast('Размер HTML не должен превышать 1 МБ');
-        try { await saveHtmlApp(await f.text(), f.name.replace(/\.html?$/i, '')); } catch (err) { O.toast((err as Error).message); }
+        O.toast('Загружаю HTML…');
+        try { await uploadHtmlApp(f, f.name.replace(/\.html?$/i, '') || 'Новое приложение'); }
+        catch (err) { O.toast((err as Error).message); }
       };
       file.click(); return;
     }

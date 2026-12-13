@@ -1,0 +1,159 @@
+/* Emoji Reactions — pills below messages & quick-react hover bar */
+.rx-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  user-select: none;
+}
+
+.rx-pill,
+.rx-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.1s ease, color 0.12s ease;
+}
+
+.rx-pill:hover,
+.rx-add:hover {
+  background: var(--card-hi);
+  border-color: var(--line2);
+}
+
+.rx-pill:active,
+.rx-add:active {
+  transform: scale(0.95);
+}
+
+.rx-pill.mine {
+  background: color-mix(in srgb, var(--accent) 20%, var(--card));
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  color: var(--head);
+}
+
+.rx-pill.mine:hover {
+  background: color-mix(in srgb, var(--accent) 28%, var(--card));
+  border-color: var(--accent);
+}
+
+.rx-pill .emo {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.rx-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 1ch;
+  text-align: center;
+}
+
+.rx-pill.mine .rx-count {
+  color: var(--head);
+}
+
+.rx-pill.rx-pop {
+  animation: rx-bump 0.22s ease-out;
+}
+
+@keyframes rx-bump {
+  0% { transform: scale(0.9); }
+  55% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+.rx-add {
+  width: 28px;
+  padding: 0;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  opacity: 0.72;
+}
+
+.msg:hover .rx-add,
+.rx-bar:focus-within .rx-add,
+.rx-add:hover {
+  opacity: 1;
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--head);
+}
+
+/* Quick-react hover strip (embeds inside .msg-tools or standalone) */
+.rx-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 4px;
+  margin-right: 2px;
+  border-right: 1px solid var(--line2);
+}
+
+.rx-qbtn,
+.rx-qmore {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.12s ease, transform 0.1s ease, color 0.12s ease;
+}
+
+.rx-qbtn .emo {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.rx-qbtn:hover,
+.rx-qmore:hover {
+  background: var(--card-hi);
+  color: var(--head);
+  transform: scale(1.12);
+}
+
+.rx-qbtn:active,
+.rx-qmore:active {
+  transform: scale(0.94);
+}
+
+/* Vice City & light gradient theme refinements */
+:root[data-theme="vice-city"] .rx-pill.mine {
+  background: color-mix(in srgb, var(--vice-pink, var(--accent)) 22%, var(--card));
+  border-color: var(--vice-pink, var(--accent));
+}
+
+:root[data-theme="gradient"][data-theme-mode="light"] .rx-pill.mine {
+  background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.8));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rx-pill,
+  .rx-add,
+  .rx-qbtn,
+  .rx-qmore {
+    transition: none;
+  }
+  .rx-pill.rx-pop {
+    animation: none;
+  }
+}
