@@ -7,6 +7,11 @@ cd /src/linux
 cargo build --release
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 REL="${CARGO_TARGET_DIR:-target}/release"
+CEF_BIN="$REL"
+if [ ! -e "$CEF_BIN/libcef.so" ]; then
+  FOUND_CEF=$(find /cef "${CARGO_TARGET_DIR:-target}" -type f -name 'libcef.so' 2>/dev/null | head -n1)
+  [ -n "$FOUND_CEF" ] && CEF_BIN=$(dirname "$FOUND_CEF")
+fi
 
 APPDIR=/tmp/Startrack.AppDir
 LIB="$APPDIR/usr/lib/startrack"
@@ -15,14 +20,35 @@ mkdir -p "$LIB/locales"
 cp "$REL/startrack" "$LIB/"
 for f in libcef.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json icudtl.dat v8_context_snapshot.bin \
          resources.pak chrome_100_percent.pak chrome_200_percent.pak; do
-  [ -e "$REL/$f" ] && cp "$REL/$f" "$LIB/"
+  if [ -e "$REL/$f" ]; then cp "$REL/$f" "$LIB/"
+  elif [ -e "$CEF_BIN/$f" ]; then cp "$CEF_BIN/$f" "$LIB/"
+  elif [ -e "$CEF_BIN/../Resources/$f" ]; then cp "$CEF_BIN/../Resources/$f" "$LIB/"
+  fi
 done
 # libEGL/libGLESv2 есть не во всех версиях CEF
-for f in "$REL"/libEGL.so "$REL"/libGLESv2.so; do [ -e "$f" ] && cp "$f" "$LIB/"; done
+for f in libEGL.so libGLESv2.so; do
+  if [ -e "$REL/$f" ]; then cp "$REL/$f" "$LIB/"
+  elif [ -e "$CEF_BIN/$f" ]; then cp "$CEF_BIN/$f" "$LIB/"
+  fi
+done
 # интерфейс на русском, en-US — запасной
-cp "$REL/locales/ru.pak" "$REL/locales/en-US.pak" "$LIB/locales/"
+LOC_DIR=""
+for d in "$REL/locales" "$CEF_BIN/locales" "$CEF_BIN/../Resources/locales"; do
+  [ -f "$d/ru.pak" ] && LOC_DIR="$d" && break
+done
+if [ -z "$LOC_DIR" ]; then
+  FOUND_LOC=$(find /cef "${CARGO_TARGET_DIR:-target}" -type f -name 'ru.pak' 2>/dev/null | head -n1)
+  [ -n "$FOUND_LOC" ] && LOC_DIR=$(dirname "$FOUND_LOC")
+fi
+if [ -n "$LOC_DIR" ]; then
+  for loc in ru.pak en-US.pak; do
+    [ -f "$LOC_DIR/$loc" ] && cp "$LOC_DIR/$loc" "$LIB/locales/"
+  done
+fi
 # в libcef.so из архива CEF отладочные символы — без них он в несколько раз меньше
-strip --strip-unneeded "$LIB/libcef.so" "$LIB/libvk_swiftshader.so"
+for f in "$LIB/libcef.so" "$LIB/libvk_swiftshader.so"; do
+  [ -f "$f" ] && strip --strip-unneeded "$f"
+done
 # Chromium loads PulseAudio dynamically, including on PipeWire desktops.
 cp -L /usr/lib/x86_64-linux-gnu/libpulse.so.0 "$LIB/"
 cp -L /usr/lib/x86_64-linux-gnu/libasyncns.so.0 "$LIB/"
