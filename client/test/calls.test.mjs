@@ -23,6 +23,29 @@ test('two clients exchange audio and video, push-to-talk respects mute and deafe
     const muted = async value => phone.waitForFunction(({ remote, value }) =>
       document.querySelector(remote) && !!document.querySelector(remote + ' .t-mute') === value, {remote,value});
     await muted(false);
+    // Check the actual gain in the receiving AudioContext. Muting the HTML
+    // audio element alone doesn't silence streams amplified above 100%.
+    await phone.evaluate(() => {
+      const connect = GainNode.prototype.connect;
+      GainNode.prototype.connect = function (destination, ...args) {
+        if (destination instanceof DynamicsCompressorNode) window.voiceGain = this.gain;
+        return connect.call(this, destination, ...args);
+      };
+    });
+    await phone.locator(remote).dispatchEvent('contextmenu');
+    const slider = phone.locator('.tm-vol input');
+    assert.equal(await slider.inputValue(), '100');
+    await slider.press('End');
+    assert.equal(await slider.inputValue(), '200');
+    await phone.waitForFunction(() => window.voiceGain?.value > 1 && document.querySelector('#audio audio')?.muted);
+    await phone.tap(deaf);
+    await phone.waitForFunction(() => window.voiceGain.value < 0.001);
+    await phone.tap(deaf);
+    await phone.waitForFunction(() => window.voiceGain.value > 1);
+    await phone.locator(remote).dispatchEvent('contextmenu');
+    await slider.dispatchEvent('dblclick');
+    assert.equal(await slider.inputValue(), '100');
+    await phone.waitForFunction(() => Math.abs(window.voiceGain.value - 1) < 0.001);
     await laptop.click(mic);
     await muted(true);
     await laptop.click('#cctl [data-act=ptt]');
