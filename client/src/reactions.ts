@@ -5,6 +5,7 @@ export type Reaction = {
   emoji: string;
   count: number;
   users: (string | number)[];
+  userIds?: (string | number)[];
 };
 
 export type ReactionsOptions = {
@@ -59,9 +60,9 @@ export function initReactions(opts: ReactionsOptions): ReactionsApi {
   const inflight = new Set<string>();
 
   const formatTooltip = (r: Reaction): string => {
-    const names = (r.users || []).map((u) => {
-      const resolved = opts.getUserName ? opts.getUserName(u) : String(u);
-      return resolved || String(u);
+    const names = (r.users || []).map((u, index) => {
+      const id = r.userIds?.[index] ?? (typeof u === 'number' ? u : undefined);
+      return (id !== undefined && opts.getUserName?.(id)) || String(u);
     });
     if (!names.length) return `${r.emoji} (${r.count})`;
     const maxShown = 8;
@@ -75,7 +76,9 @@ export function initReactions(opts: ReactionsOptions): ReactionsApi {
     const pills = reactions
       .filter((r) => r && r.count > 0 && r.emoji)
       .map((r) => {
-        const mine = Array.isArray(r.users) && r.users.some((u) => String(u) === meStr);
+        // Current API returns usernames in users and the stable IDs in userIds.
+        const ids = r.userIds ?? r.users?.filter(u => typeof u === 'number');
+        const mine = !!ids?.some(u => String(u) === meStr);
         const tip = formatTooltip(r);
         return (
           `<button type="button" class="rx-pill${mine ? ' mine' : ''}" ` +

@@ -205,3 +205,26 @@ test('members, kick, ban/unban, leave, audit log, voice state, and server delete
 
   db.close();
 });
+
+test('server artwork is stored once, rolls back on invalid input and is removed with the server', async () => {
+  const { db, call, servers } = setup();
+  const alice = { id: 1 };
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const { server } = await call('POST', '/api/servers', alice, { name: 'Орбита', icon: png, language: 'ru' });
+  const path = '/api/servers/' + server.id;
+  assert.equal(server.channels.find(c => c.type === 'text').name, 'общий');
+  assert.match(server.icon, /^\/api\/server-images\/[0-9a-f]{32}$/);
+  const id = server.icon.split('/').pop();
+  assert.equal(servers.getImage(id).mime, 'image/png');
+  const { server: updated } = await call('PATCH', path, alice, { icon: server.icon, banner: png });
+  assert.equal(updated.icon, server.icon);
+  assert.notEqual(updated.banner, updated.icon);
+  await assert.rejects(call('PATCH', path, alice, { icon: null, banner: 'data:image/png;base64,YWJj' }), e => e[0] === 415);
+  assert.ok(servers.getImage(id));
+  assert.equal(servers.getServerView(server.id).banner, updated.banner);
+  await call('PATCH', path, alice, { icon: null });
+  assert.equal(servers.getImage(id), undefined);
+  await call('DELETE', path, alice);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM server_images').get().n, 0);
+  db.close();
+});

@@ -13,7 +13,7 @@ import { initApps } from './apps.js';
 import { createDirectCalls } from './direct-calls.js';
 import { createTyping } from './typing.js';
 import { createSupportScreens } from './support-screens.js';
-import { initChatFeatures } from './chat-features.js';
+import { initChatFeatures, prepareDmHistory } from './chat-features.js';
 import { serveWeb } from './web.js';
 import { createYoutubeRelay } from './youtube-relay.js';
 import { PERMS } from './roles.js';
@@ -93,6 +93,10 @@ addColumn('files', 'duration', 'REAL');
 addColumn('messages', 'reply', 'INTEGER');
 addColumn('messages', 'channel', 'TEXT');
 addColumn('messages', 'edited', 'INTEGER');
+addColumn('messages', 'client_id', 'TEXT');
+addColumn('files', 'channel', 'TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_delivery ON messages (sender, client_id) WHERE client_id IS NOT NULL');
+db.exec('CREATE INDEX IF NOT EXISTS files_channel ON files (channel) WHERE channel IS NOT NULL');
 db.exec('CREATE INDEX IF NOT EXISTS messages_grp ON messages (grp, id)');
 db.exec('CREATE INDEX IF NOT EXISTS messages_album ON messages (album)');
 db.exec('CREATE INDEX IF NOT EXISTS messages_pin_grp ON messages (grp, pinned_at)');
@@ -183,7 +187,8 @@ const q = {
     SELECT f.a, f.b, f.status AS rel, ${cols('u')} FROM friends f
     JOIN users u ON u.id = CASE WHEN f.a = ? THEN f.b ELSE f.a END
     WHERE f.a = ? OR f.b = ?`),
-  addMsg: db.prepare('INSERT INTO messages (sender, recipient, text, created, file, grp, kind, album) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  addMsg: db.prepare('INSERT INTO messages (sender, recipient, text, created, file, grp, kind, album, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  sent: db.prepare('SELECT id FROM messages WHERE sender = ? AND client_id = ?'),
   msg: db.prepare('SELECT * FROM messages WHERE id = ?'),
   msgFull: db.prepare(`
     SELECT m.*, u.username AS sname, pu.username AS pinned_by_name,
@@ -194,16 +199,8 @@ const q = {
   pinMsg: db.prepare('UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE id = ?'),
   delMsg: db.prepare('DELETE FROM messages WHERE id = ?'),
   delFile: db.prepare('DELETE FROM files WHERE id = ?'),
-  history: db.prepare(`
-    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
-    LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
-    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.channel IS NULL AND m.id < ?
-    ORDER BY m.id DESC LIMIT ?`),
-  historyAfter: db.prepare(`
-    SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
-    LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
-    WHERE ((m.sender = ? AND m.recipient = ?) OR (m.sender = ? AND m.recipient = ?)) AND m.grp IS NULL AND m.channel IS NULL AND m.id > ?
-    ORDER BY m.id ASC LIMIT ?`),
+  history: prepareDmHistory(db),
+  historyAfter: prepareDmHistory(db, true),
   pinnedDm: db.prepare(`
     SELECT m.*, pu.username AS pinned_by_name, f.name AS fname, f.size AS fsize, f.type AS ftype, f.w AS fw, f.h AS fh, f.gif AS fgif, f.media AS fmedia, f.duration AS fduration FROM messages m
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users pu ON pu.id = m.pinned_by
@@ -225,7 +222,7 @@ const q = {
     LEFT JOIN files f ON f.id = m.file LEFT JOIN users u ON u.id = m.sender LEFT JOIN users pu ON pu.id = m.pinned_by
     WHERE m.grp = ? AND m.pinned_at IS NOT NULL
     ORDER BY m.pinned_at DESC, m.id DESC`),
-  addFile: db.prepare('INSERT INTO files (id, sender, recipient, name, size, type, w, h, created, grp, gif, media, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  addFile: db.prepare('INSERT INTO files (id, sender, recipient, name, size, type, w, h, created, grp, gif, media, duration, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   file: db.prepare('SELECT * FROM files WHERE id = ?'),
   setFileGif: db.prepare('UPDATE files SET gif = ? WHERE id = ?'),
   gifs: db.prepare('SELECT hash, w, h FROM gifs WHERE uid = ? ORDER BY created DESC'),
@@ -284,9 +281,30 @@ const msgBase = (m) => chatFeatures.decorate({
   pinned_by: m.pinned_by || null,
   ...(m.pinned_by_name ? { pinned_by_name: m.pinned_by_name } : {}),
   reply: m.reply,
+  ...(m.client_id ? { clientId: m.client_id } : {}),
+  ...(m.forwarded_from ? { forwardedFrom: m.forwarded_from } : {}),
+  ...(m.channel ? { channel: m.channel, sname: m.sname } : {}),
   ...(m.grp ? { grp: m.grp, kind: m.kind || null, sname: m.sname } : {}),
 });
 const msgOut = (m, uid = null) => messageExtras.decorate(msgBase(m), uid);
+
+// Retries after a lost HTTP response return the original row, even after a restart.
+// Called after the ordinary permission checks. Never reuse a key across destinations.
+function findSent(me, body, { peer = 0, group = null, channel = null, file = null }) {
+  if (body.clientId == null) return null;
+  if (typeof body.clientId !== 'string' || !/^[a-zA-Z0-9_-]{12,80}$/.test(body.clientId)) {
+    throw [400, 'Неверный идентификатор отправки'];
+  }
+  const sent = q.sent.get(me.id, body.clientId);
+  if (!sent) return null;
+  const m = q.msgFull.get(sent.id);
+  if (m.recipient !== peer || m.grp !== group || m.channel !== channel || !!m.file !== !!file ||
+      file && (file.name !== m.fname || file.size !== m.fsize || file.type !== m.ftype) ||
+      m.text !== String(body.text ?? '').trim().slice(0, 4000) || m.reply !== (Number(body.reply) || null)) {
+    throw [409, 'Этот идентификатор отправки уже использован'];
+  }
+  return msgOut(m, me.id);
+}
 
 // --- auth ---
 function hashPass(pass) {
@@ -335,7 +353,7 @@ function push(userId, event) {
 function friendIds(userId) {
   return q.relsOf.all(userId, userId, userId).filter((r) => r.rel === 'accepted').map((r) => r.id);
 }
-// кому важен статус «в сети»: друзья и все, с кем есть общая группа
+// Контакты для функций, доступных друзьям и участникам общих групп (например, звуков).
 function contactIds(userId) {
   return [...new Set([...friendIds(userId), ...q.coMembers.all(userId).map((r) => r.uid)])];
 }
@@ -369,13 +387,13 @@ function announce(id) {
   const status = statusOf(u);
   if (shown.get(id) === status) return;
   shown.set(id, status);
-  for (const f of contactIds(id)) push(f, { type: 'presence', userId: id, online: status !== 'offline', status });
+  pushPublicUpdate(id, { type: 'presence', userId: id, online: status !== 'offline', status });
 }
 // Профиль изменился: контактам — как его видят они, своим вкладкам и устройствам — целиком
 function pushProfile(id) {
   const u = q.userById.get(id);
   const view = pub(u);
-  for (const f of contactIds(id)) push(f, { type: 'user', user: view });
+  pushPublicUpdate(id, { type: 'user', user: view });
   push(id, { type: 'me', user: selfView(u) });
 }
 // --- «Играет в …», как в Discord ---
@@ -474,7 +492,7 @@ function announceGame(id) {
   const key = game ? `${game.app}|${game.steam}|${game.name}|${game.start}` : '';
   if ((shownGame.get(id) || '') === key) return;
   shownGame.set(id, key);
-  for (const f of contactIds(id)) push(f, { type: 'game', userId: id, game });
+  pushPublicUpdate(id, { type: 'game', userId: id, game });
   push(id, { type: 'game', userId: id, game: gameOf(id) });
 }
 // Иконка игры из CDN Discord (d<id>) или шапка из Steam (s<appid>): скачиваем один раз и отдаём сами —
@@ -523,7 +541,8 @@ function isFriend(a, b) {
   return r && r.status === 'accepted';
 }
 // вложение видят участники группы или двое из личной беседы
-const canSee = (me, f) => !!f && (f.grp ? isMember(f.grp, me.id) : f.sender === me.id || f.recipient === me.id);
+const canSee = (me, f) => !!f && (f.channel ? servers.canAccessChannel(f.channel, me.id)
+  : f.grp ? isMember(f.grp, me.id) : f.sender === me.id || f.recipient === me.id);
 
 // --- избранные гифки и звуки звуковой панели ---
 const gifPath = (hash) => path.join(GIFS_DIR, hash + '.gif');
@@ -604,11 +623,11 @@ function memberGroup(me, gid) {
   return g;
 }
 // Сообщение в группу (и системное: «X добавил(а) Y» и т.п.) — всем участникам через WebSocket
-function groupMsg(gid, sender, text, kind = null, file = null, reply = null, album = null) {
+function groupMsg(gid, sender, text, kind = null, file = null, reply = null, album = null, clientId = null) {
   const created = Date.now();
-  const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind, album);
+  const { lastInsertRowid } = q.addMsg.run(sender.id, 0, text, created, file?.id ?? null, gid, kind, album, clientId);
   const msg = messageExtras.decorate(
-    chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, album, pinned_at: null, pinned_by: null, grp: gid, kind, sname: sender.username }, reply),
+    chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: sender.id, recipient: 0, text, created, file, album, pinned_at: null, pinned_by: null, grp: gid, kind, sname: sender.username, ...(clientId ? { clientId } : {}) }, reply),
     sender.id
   );
   pushGroup(gid, { type: 'message', msg });
@@ -690,15 +709,40 @@ function userFacts(id) {
 }
 const apps = initApps(db, { directory: path.join(DATA_DIR, 'apps'), secret: SECRET, minFree: MIN_FREE });
 const verity = initVerity(db, { addColumn, push, userFacts, apps });
-const chatFeatures = initChatFeatures({ db, q, isFriend, isMember, memberIds, push, pushGroup, filesDir: FILES_DIR, postFile, verify });
+const chatFeatures = initChatFeatures({ db, q, isFriend, isMember, memberIds, push, pushGroup, filesDir: FILES_DIR, postFile, fileTarget, verify,
+  canAccessChannel: (channel, uid) => servers.canAccessChannel(channel, uid) });
 const youtubeRelay = createYoutubeRelay({ verify });
 const servers = initServers({
   db,
   push,
   pub,
-  decorateMsg: (m) => messageExtras.decorate(m),
+  findSent,
+  decorateMsg: (m) => messageExtras.decorate(chatFeatures.decorate(m)),
+  decorateMany: (messages, uid) => messageExtras.decorateMany(messages.map(chatFeatures.decorate), uid),
+  onDeleteFiles: (channel) => {
+    for (const { id } of db.prepare('SELECT id FROM files WHERE channel = ?').all(channel)) {
+      fs.rmSync(path.join(FILES_DIR, id), { force: true });
+      q.delFile.run(id);
+    }
+  },
   onKickVoice: (room, uid) => lk.removeParticipant(room, String(uid)).catch(() => {}),
 });
+// Участники сервера уже видят эти данные в списке участников. Подписка на их
+// изменения не делает их друзьями и не расширяет права на другие функции.
+const sharedServerUsers = db.prepare(`
+  SELECT DISTINCT b.uid FROM server_members a
+  JOIN server_members b ON b.server_id = a.server_id AND b.uid != a.uid WHERE a.uid = ?
+`);
+function pushPublicUpdate(id, event) {
+  const recipients = new Set(contactIds(id));
+  for (const { uid } of sharedServerUsers.iterate(id)) {
+    if (online(uid) && !recipients.has(uid) && !social.isBlocked(id, uid)) recipients.add(uid);
+  }
+  const data = JSON.stringify(event);
+  for (const uid of recipients) {
+    for (const ws of sockets.get(uid) || []) ws.send(data);
+  }
+}
 const qChannelServer = db.prepare('SELECT server_id FROM server_channels WHERE id = ?');
 const pushChannel = (channelId, event) => {
   const row = qChannelServer.get(String(channelId || ''));
@@ -728,7 +772,27 @@ const social = initSocial({
   canAccessChannel: servers.canAccessChannel,
   pushGroup,
 });
+function validateGroupPost(me, group) {
+  const g = memberGroup(me, group);
+  if (isMuted(g.id, me.id)) throw [403, 'Вам временно запрещено писать в этой группе'];
+  if (!parsePerms(g.perms).send_messages && !isGroupAdmin(g, me.id)) {
+    throw [403, 'Отправка сообщений отключена администратором группы'];
+  }
+  return g;
+}
+
+// Polls and thread replies share chat permissions and the channel's slow mode.
+// Return a callback to account for a post only after it has been stored.
+function validateDiscussionPost(me, group, channel) {
+  if (channel) {
+    const { ch } = servers.validatePost(me, channel);
+    return () => servers.recordPost(ch, me.id);
+  }
+  if (group) validateGroupPost(me, group);
+}
+
 const threads = initThreads({
+  validateDiscussionPost,
   db,
   isMember,
   canAccessChannel: servers.canAccessChannel,
@@ -737,6 +801,7 @@ const threads = initThreads({
   pushChannel,
 });
 const polls = initPolls({
+  validateDiscussionPost,
   db,
   isFriend,
   isMember,
@@ -748,6 +813,8 @@ const polls = initPolls({
 });
 const messageExtras = initMessageExtras({
   db,
+  validateDiscussionPost,
+  prepareForwardFile,
   isFriend,
   isMember,
   push,
@@ -891,10 +958,10 @@ const routes = {
     const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 50));
     if (url.searchParams.has('after')) {
       const after = Number(url.searchParams.get('after')) || 0;
-      return q.historyAfter.all(me.id, peer, peer, me.id, after, Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 200))).map(msgOut);
+      return q.historyAfter(me.id, peer, after, Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 200))).map(msgOut);
     }
     const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
-    return messageExtras.decorateMany(q.history.all(me.id, peer, peer, me.id, before, limit).reverse().map(msgBase), me.id);
+    return messageExtras.decorateMany(q.history(me.id, peer, before, limit).reverse().map(msgBase), me.id);
   },
   'POST /api/dm/messages': async (me, b) => {
     const peer = Number(b.peer);
@@ -902,11 +969,13 @@ const routes = {
     if (!text) throw [400, 'Пустое сообщение'];
     if (!isFriend(me.id, peer)) throw [403, 'Писать можно только друзьям'];
     if (social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
+    const previous = findSent(me, b, { peer });
+    if (previous) return previous;
     const reply = chatFeatures.validateReply(me, peer, 0, b.reply);
     const created = Date.now();
-    const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null, null);
+    const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, null, null, null, null, b.clientId ?? null);
     const msg = messageExtras.decorate(
-      chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null, album: null, pinned_at: null, pinned_by: null }, reply),
+      chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: null, album: null, pinned_at: null, pinned_by: null, ...(b.clientId ? { clientId: b.clientId } : {}) }, reply),
       me.id
     );
     push(peer, { type: 'message', msg });
@@ -933,7 +1002,7 @@ const routes = {
     const wantPin = b.pinned !== false;
     if (m.grp) {
       const g = memberGroup(me, m.grp);
-      if (isMuted(g.id, me.id)) throw [403, 'Вы замучены в этой группе'];
+      if (isMuted(g.id, me.id)) throw [403, 'Вы временно не можете писать в этой группе'];
       const perms = parsePerms(g.perms);
       if (!perms.pin_messages && !isGroupAdmin(g, me.id)) {
         throw [403, 'Закреплять сообщения могут только администраторы группы'];
@@ -961,7 +1030,10 @@ const routes = {
   'POST /api/messages/delete': async (me, b) => {
     const m = q.msg.get(Number(b.id));
     if (!m || m.kind) throw [404, 'Сообщение не найдено'];
-    if (m.grp) {
+    if (m.channel) {
+      if (!servers.canAccessChannel(m.channel, me.id)) throw [404, 'Сообщение не найдено'];
+      if (m.sender !== me.id && !canInChannel(m.channel, me.id, 'MANAGE_MESSAGES')) throw [403, 'Нет прав на удаление'];
+    } else if (m.grp) {
       const g = q.group.get(m.grp);
       if (!g || !isMember(m.grp, me.id)) throw [404, 'Сообщение не найдено'];
       if (m.sender !== me.id && !isGroupAdmin(g, me.id)) {
@@ -976,7 +1048,8 @@ const routes = {
       fs.rmSync(path.join(FILES_DIR, m.file), { force: true });
     }
     const event = { type: 'message_deleted', id: m.id, grp: m.grp || null, peer: m.grp ? null : m.recipient, sender: m.sender };
-    if (m.grp) pushGroup(m.grp, event);
+    if (m.channel) pushChannel(m.channel, { ...event, channel: m.channel });
+    else if (m.grp) pushGroup(m.grp, event);
     else { push(m.recipient, event); push(me.id, event); }
     return { ok: true };
   },
@@ -1197,15 +1270,12 @@ const routes = {
     return messageExtras.decorateMany(q.groupHistory.all(g.id, before, limit).reverse().map(msgBase), me.id);
   },
   'POST /api/group/messages': async (me, b) => {
-    const g = memberGroup(me, b.group);
-    if (isMuted(g.id, me.id)) throw [403, 'Вы замучены в этой группе'];
-    const perms = parsePerms(g.perms);
-    if (!perms.send_messages && !isGroupAdmin(g, me.id)) {
-      throw [403, 'Отправка сообщений отключена администратором группы'];
-    }
+    const g = validateGroupPost(me, b.group);
     const text = String(b.text || '').trim().slice(0, 4000);
     if (!text) throw [400, 'Пустое сообщение'];
-    return groupMsg(g.id, me, text, null, null, chatFeatures.validateReply(me, 0, g.id, b.reply));
+    const previous = findSent(me, b, { group: g.id });
+    if (previous) return previous;
+    return groupMsg(g.id, me, text, null, null, chatFeatures.validateReply(me, 0, g.id, b.reply), null, b.clientId);
   },
   'GET /api/gifs': async (me) => q.gifs.all(me.id),
   // ★ на гифке в чате: в избранное
@@ -1231,11 +1301,12 @@ const routes = {
     const g = q.gif.get(me.id, String(b.hash || ''));
     if (!g) throw [404, 'Гифка не найдена'];
     const gid = Number(b.group) || 0;
-    const peer = gid ? 0 : Number(b.peer);
-    fileTarget(me, gid, peer);
+    const peer = gid ? 0 : Number(b.peer) || 0;
+    const channel = b.channel ? String(b.channel) : null;
+    const { replyId: reply } = fileTarget(me, gid, peer, channel, b.reply);
     const id = crypto.randomBytes(16).toString('hex');
     try { fs.linkSync(gifPath(g.hash), path.join(FILES_DIR, id)); } catch { fs.copyFileSync(gifPath(g.hash), path.join(FILES_DIR, id)); }
-    return postFile(me, peer, gid, { id, name: g.hash.slice(0, 12) + '.gif', size: g.size, type: 'image/gif', w: g.w, h: g.h, gif: g.hash });
+    return postFile(me, peer, gid, { id, name: g.hash.slice(0, 12) + '.gif', size: g.size, type: 'image/gif', w: g.w, h: g.h, gif: g.hash }, reply, '', null, channel);
   },
   // Звуки свои и тех, с кем звоним (?users=1,2,3): только свои и контактов
   'GET /api/sounds': async (me, _b, url) => {
@@ -1299,13 +1370,9 @@ const routes = {
 
 async function issueCallToken(me, b) {
   let room;
-  if (b.channel) {
-    const channelId = String(b.channel).replace(/^ch_/, '');
-    if (!servers.canAccessChannel(channelId, me.id)) throw [403, 'Нет доступа к голосовому каналу'];
-    room = `ch_${channelId}`;
-  } else if (typeof b.room === 'string' && b.room.startsWith('ch_')) {
-    const channelId = b.room.slice(3);
-    if (!servers.canAccessChannel(channelId, me.id)) throw [403, 'Нет доступа к голосовому каналу'];
+  if (b.channel || (typeof b.room === 'string' && b.room.startsWith('ch_'))) {
+    const channelId = String(b.channel || b.room).replace(/^ch_/, '');
+    if (!servers.canAccessChannel(channelId, me.id, 'voice')) throw [403, 'Нет доступа к голосовому каналу'];
     room = `ch_${channelId}`;
   } else if (b.group) room = groupRoom(memberGroup(me, b.group).id);
   else {
@@ -1322,30 +1389,77 @@ async function issueCallToken(me, b) {
 
 const bearer = (req) => (req.headers.authorization || '').replace('Bearer ', '');
 
-function fileTarget(me, gid, peer) {
+function fileTarget(me, gid, peer, channel = null, reply = null, retry, file) {
+  if (channel) {
+    if (gid || peer) throw [400, 'Укажите одну беседу'];
+    return servers.validatePost(me, channel, reply, retry, file);
+  }
   if (gid) {
-    const g = q.group.get(gid);
-    if (!g || !isMember(gid, me.id)) throw [404, 'Группа не найдена'];
-    if (isMuted(gid, me.id)) throw [403, 'Вы замучены в этой группе'];
+    const g = validateGroupPost(me, gid);
     const perms = parsePerms(g.perms);
     if (!perms.send_media && !isGroupAdmin(g, me.id)) throw [403, 'Отправка файлов отключена администратором группы'];
   }
   if (!gid && !isFriend(me.id, peer)) throw [403, 'Отправлять файлы можно только друзьям'];
   if (!gid && social.isBlocked(me.id, peer)) throw [403, 'Пользователь заблокирован'];
+  const previous = retry && findSent(me, retry, { peer, group: gid || null, file });
+  return previous ? { previous } : { replyId: chatFeatures.validateReply(me, peer, gid, reply) };
 }
-// Сообщение с уже сохранённым на диске вложением meta — в личку или в группу
-function postFile(me, peer, gid, meta, reply = null, text = '', album = null) {
-  q.addFile.run(meta.id, me.id, peer, meta.name, meta.size, meta.type, meta.w, meta.h, Date.now(), gid || null, meta.gif ?? null, meta.media ?? null, meta.duration ?? null);
-  if (gid) return groupMsg(gid, me, text, null, meta, reply, album);
-  const created = Date.now();
-  const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, meta.id, null, null, album);
-  const msg = messageExtras.decorate(
-    chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: meta, album, pinned_at: null, pinned_by: null }, reply),
-    me.id
-  );
-  push(peer, { type: 'message', msg });
-  push(me.id, { type: 'message', msg });
-  return msg;
+// Each forward has its own file ID and audience. File bytes are immutable,
+// so unlinking a message must not remove another chat's copy.
+async function prepareForwardFile(me, sourceId, peer, gid, channel) {
+  const source = q.file.get(sourceId);
+  if (!canSee(me, source)) throw [404, 'Вложение не найдено'];
+  fileTarget(me, gid, peer, channel);
+  const id = crypto.randomBytes(16).toString('hex');
+  const from = path.join(FILES_DIR, source.id);
+  const to = path.join(FILES_DIR, id);
+  try {
+    await fs.promises.link(from, to);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw [404, 'Вложение не найдено'];
+    const disk = fs.statfsSync(FILES_DIR);
+    if (disk.bavail * disk.bsize - source.size < MIN_FREE) throw [507, 'На сервере закончилось место'];
+    await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+  }
+  return {
+    id,
+    save(created) {
+      if (!canSee(me, q.file.get(sourceId))) throw [404, 'Вложение недоступно'];
+      fileTarget(me, gid, peer, channel);
+      q.addFile.run(id, me.id, peer, source.name, source.size, source.type, source.w, source.h, created,
+        gid || null, source.gif, source.media, source.duration, channel || null);
+    },
+    discard() { fs.rmSync(to, { force: true }); },
+  };
+}
+
+// Membership, slowmode and media permissions may change while the file is uploading.
+function postFile(me, peer, gid, meta, reply = null, text = '', album = null, channel = null, clientId = null) {
+  try {
+    const body = { text, reply, clientId };
+    const { previous } = fileTarget(me, gid, peer, channel, reply, body, meta);
+    if (previous) {
+      // An overlapping upload with the same id finished first.
+      fs.rmSync(path.join(FILES_DIR, meta.id), { force: true });
+      return previous;
+    }
+    q.addFile.run(meta.id, me.id, peer, meta.name, meta.size, meta.type, meta.w, meta.h, Date.now(), gid || null, meta.gif ?? null, meta.media ?? null, meta.duration ?? null, channel);
+    if (channel) return servers.sendChannelMessage(me, channel, body, meta, album);
+    if (gid) return groupMsg(gid, me, text, null, meta, reply, album, clientId);
+    const created = Date.now();
+    const { lastInsertRowid } = q.addMsg.run(me.id, peer, text, created, meta.id, null, null, album, clientId);
+    const msg = messageExtras.decorate(
+      chatFeatures.attachReply({ id: Number(lastInsertRowid), sender: me.id, recipient: peer, text, created, file: meta, album, pinned_at: null, pinned_by: null, ...(clientId ? { clientId } : {}) }, reply),
+      me.id
+    );
+    push(peer, { type: 'message', msg });
+    push(me.id, { type: 'message', msg });
+    return msg;
+  } catch (err) {
+    q.delFile.run(meta.id);
+    fs.rmSync(path.join(FILES_DIR, meta.id), { force: true });
+    throw err;
+  }
 }
 
 // Отправка файла в личку (?peer=) или в группу (?group=): тело запроса — сам файл, имя и размеры
@@ -1355,14 +1469,10 @@ async function uploadFile(req, res, url, send) {
   if (!me) return send(401, { error: 'Нужно войти' });
   const gid = Number(url.searchParams.get('group')) || 0;
   const peer = gid ? 0 : Number(url.searchParams.get('peer'));
-  try { fileTarget(me, gid, peer); } catch (e) { return send(e[0], { error: e[1] }); }
-  let reply;
-  try { reply = chatFeatures.validateReply(me, peer, gid, url.searchParams.get('reply')); } catch(e) { return send(e[0], {error:e[1]}); }
+  const channel = url.searchParams.get('channel') || null;
   const size = Number(req.headers['content-length']);
   if (!size) return send(400, { error: 'Пустой файл' });
   if (size > MAX_FILE) return send(413, { error: `Файл больше ${MAX_FILE / 1048576} МБ` });
-  const disk = fs.statfsSync(FILES_DIR);
-  if (disk.bavail * disk.bsize - size < MIN_FREE) return send(507, { error: 'На сервере закончилось место' });
   const name = String(url.searchParams.get('name') || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 200) || 'file';
   const ct = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
   const type = /^[\w.+-]+\/[\w.+-]+$/.test(ct) ? ct : 'application/octet-stream';
@@ -1370,6 +1480,19 @@ async function uploadFile(req, res, url, send) {
   const albumRaw = String(url.searchParams.get('album') || '').trim();
   const album = /^[a-zA-Z0-9_-]{4,48}$/.test(albumRaw) ? albumRaw : null;
   const text = String(url.searchParams.get('text') || '').trim().slice(0, 4000);
+  const clientId = url.searchParams.get('clientId');
+  let reply = url.searchParams.get('reply');
+  try {
+    const target = fileTarget(me, gid, peer, channel, reply, { text, reply, clientId }, { name, size, type });
+    if (target.previous) return send(200, target.previous);
+    reply = target.replyId;
+  } catch (err) {
+    if (Array.isArray(err)) return send(err[0], { error: err[1] });
+    console.error(err);
+    return send(500, { error: 'Не удалось проверить вложение' });
+  }
+  const disk = fs.statfsSync(FILES_DIR);
+  if (disk.bavail * disk.bsize - size < MIN_FREE) return send(507, { error: 'На сервере закончилось место' });
   const id = crypto.randomBytes(16).toString('hex');
   const file = path.join(FILES_DIR, id);
   let got = 0;
@@ -1393,9 +1516,12 @@ async function uploadFile(req, res, url, send) {
   if (url.searchParams.get('media') === 'voice' && type.startsWith('audio/')) meta.media = 'voice';
   const duration=Number(url.searchParams.get('duration'));
   if(meta.media==='voice' && duration>0 && duration<=300)meta.duration=duration;
-  // из группы могли выйти, пока файл грузился
-  if (gid && !isMember(gid, me.id)) { fs.rmSync(file, { force: true }); return send(404, { error: 'Группа не найдена' }); }
-  send(200, postFile(me, peer, gid, meta, reply, text, album));
+  try { send(200, postFile(me, peer, gid, meta, reply, text, album, channel, clientId)); }
+  catch (err) {
+    if (Array.isArray(err)) return send(err[0], { error: err[1] });
+    console.error(err);
+    return send(500, { error: 'Не удалось сохранить файл' });
+  }
 }
 
 // Небольшой файл целиком в память (картинки профиля, гифки, звуки); null — загрузка прервалась
@@ -1606,7 +1732,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (await youtubeRelay.handle(req, res, url, send)) return;
-  if (serveWeb(req, res, url)) return;
+  if (await serveWeb(req, res, url)) return;
   try { if (await chatFeatures.raw(req, res, url, send)) return; } catch(e) { console.error(e); return send(500,{error:'Не удалось обработать стикер'}); }
   // Общая мелодия входящего звонка: файл кладёт админ в DATA_DIR/ringtone.mp3, отдаём только вошедшим
   if (url.pathname === '/api/ringtone' && req.method === 'GET') {
@@ -1635,6 +1761,16 @@ const server = http.createServer(async (req, res) => {
     });
     return res.end(buf);
   }
+  const serverImage = /^\/api\/server-images\/([0-9a-f]{32})$/.exec(url.pathname)?.[1];
+  if (serverImage && req.method === 'GET') {
+    const image = servers.getImage(serverImage);
+    if (!image) return send(404, { error: 'Изображение не найдено' });
+    res.writeHead(200, {
+      'Content-Type': image.mime, 'Content-Length': image.data.length,
+      'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=604800, immutable',
+    });
+    return res.end(image.data);
+  }
   const image = /^\/api\/avatars\/([0-9a-f]{32}\.(png|jpg|webp|gif))$/.exec(url.pathname)?.[1];
   if (image && req.method === 'GET') return sendImage(res, AVATARS_DIR, image, send);
   const gif = /^\/api\/gifs\/([0-9a-f]{64}\.gif)$/.exec(url.pathname)?.[1];
@@ -1651,7 +1787,10 @@ const server = http.createServer(async (req, res) => {
     let body = {};
     if (req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' || req.method === 'DELETE') {
       // Верити принимает картинки, аудио и видео прямо в JSON — ему лимит побольше
-      const max = url.pathname.startsWith('/api/verity') ? 60e6 : url.pathname === '/api/apps/save' ? 1_100_000 : url.pathname === '/api/support/screen/frame' ? 710000 : 1e5;
+      const serverForm = (req.method === 'POST' && url.pathname === '/api/servers') ||
+        (req.method === 'PATCH' && /^\/api\/servers\/[^/]+$/.test(url.pathname));
+      const max = url.pathname.startsWith('/api/verity') ? 60e6 : url.pathname === '/api/apps/save' ? 1_100_000
+        : url.pathname === '/api/support/screen/frame' ? 710000 : serverForm ? 850_000 : 1e5;
       const chunks = [];
       let n = 0;
       for await (const chunk of req) {
@@ -1743,12 +1882,14 @@ function onParty(ws, me, m) {
 
 const wss = new WebSocketServer({ server, path: '/ws' });
 wss.on('connection', (ws, req) => {
+  // A broken transport must only affect this socket. Cleanup runs on 'close'.
+  ws.on('error', () => ws.terminate());
   const me = verify(new URL(req.url, 'http://x').searchParams.get('token'));
   if (!me) return ws.close(4001, 'unauthorized');
   if (!sockets.has(me.id)) sockets.set(me.id, new Set());
   sockets.get(me.id).add(ws);
   ws.uid = me.id;
-  ws.send(JSON.stringify({ type: 'me', user: selfView(me) }));
+  ws.send(JSON.stringify({ type: 'me', user: selfView(me), heartbeat: true, delivery: true }));
   ws.send(JSON.stringify({ type: 'dcalls', calls: dcalls.snapshot(me.id).filter((c) => isFriend(me.id, c.peer)) }));
   q.seen.run(Date.now(), me.id);
   announce(me.id);
@@ -1760,6 +1901,10 @@ wss.on('connection', (ws, req) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object') return;
+    if (m.type === 'ping' && Number.isSafeInteger(m.at)) {
+      ws.send(JSON.stringify({ type: 'pong', at: m.at }));
+      return;
+    }
     if (m.type === 'typing') {
       const gid = Number(m.group) || 0, peer = Number(m.peer) || 0;
       if (typeof m.active !== 'boolean' || (gid ? !isMember(gid, me.id) : !isFriend(me.id, peer) || social.isBlocked(me.id, peer))) return;

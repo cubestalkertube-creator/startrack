@@ -6,6 +6,7 @@ export function initPolls({
   isFriend = () => false,
   isMember = () => false,
   canAccessChannel = () => false,
+  validateDiscussionPost = () => {},
   push = () => {},
   pushGroup = () => {},
   pushChannel = () => {},
@@ -202,6 +203,7 @@ export function initPolls({
         expiresAt = now + Math.min(sec, 30 * 86400) * 1000;
       }
 
+      const recordPost = validateDiscussionPost(me, group, channel);
       const pollId = crypto.randomBytes(8).toString('hex');
       const { lastInsertRowid } = insertMsg.run(
         me.id,
@@ -218,6 +220,7 @@ export function initPolls({
         insertOpt.run(optId, pollId, text, idx);
       });
 
+      recordPost?.();
       const row = getPollQ.get(pollId);
       const poll = formatPoll(row, me.id);
       const publicPoll = formatPoll(row, null);

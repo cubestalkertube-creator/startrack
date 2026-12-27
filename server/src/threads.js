@@ -6,6 +6,7 @@ export function initThreads({
   isMember = () => false,
   canAccessChannel = () => false,
   canInChannel = null,
+  validateDiscussionPost = () => {},
   pushGroup = () => {},
   pushChannel = () => {},
 } = {}) {
@@ -152,6 +153,7 @@ export function initThreads({
       if (m.channel ? !canAccessChannel(m.channel, me.id) : !isMember(m.grp, me.id)) {
         throw [404, 'Сообщение не найдено'];
       }
+      validateDiscussionPost(me, m.grp, m.channel);
       const existing = getThreadByMsg.get(m.id);
       if (existing) throw [409, 'Ветка для этого сообщения уже существует'];
 
@@ -195,12 +197,14 @@ export function initThreads({
       const t = getThreadById.get(id);
       if (!canAccessThread(me, t)) throw [404, 'Ветка не найдена'];
       if (t.archived) throw [400, 'Ветка в архиве'];
+      const recordPost = validateDiscussionPost(me, t.grp, t.channel);
       const text = String(b.text ?? '').trim();
       if (!text) throw [400, 'Пустое сообщение'];
       if (text.length > 4000) throw [400, 'Сообщение слишком длинное'];
       const now = Date.now();
       const { lastInsertRowid } = insertThreadMsg.run(t.id, me.id, text, now);
       touchThread.run(now, t.id);
+      recordPost?.();
       const message = {
         id: Number(lastInsertRowid),
         threadId: t.id,
@@ -217,7 +221,7 @@ export function initThreads({
         message,
         messageCount,
       });
-      return { message };
+      return { message, messageCount };
     },
 
     'POST /api/threads/:id/archive': async (me, b, url, params) => {

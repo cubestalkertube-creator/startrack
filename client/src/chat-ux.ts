@@ -1,5 +1,6 @@
 import './chat-ux.css';
 
+type BlockedUser = { id: number; username: string; display?: string; avatar?: string };
 export type NotifyLevel = 'all' | 'mentions' | 'none';
 export type ChatDensity = 'cozy' | 'compact';
 
@@ -34,16 +35,7 @@ export type InboxMentionItem = {
   unread?: boolean;
 };
 
-export type BookmarkItem = {
-  messageId: number;
-  convKey?: string;
-  convName?: string;
-  sender?: number;
-  senderName?: string;
-  text: string;
-  created?: number;
-  savedAt?: number;
-};
+export type BookmarkItem = InboxMentionItem & { savedAt?: number };
 
 export type ChatUxOptions = {
   api: (path: string, body?: unknown) => Promise<any>;
@@ -54,7 +46,9 @@ export type ChatUxOptions = {
   toast?: (msg: string) => void;
   getMentions?: () => MentionCandidate[];
   getChannels?: () => ChannelCandidate[];
-  getUnreadMentions?: () => InboxMentionItem[];
+  loadMentions: () => Promise<InboxMentionItem[]>;
+  loadBookmarks: () => Promise<BookmarkItem[]>;
+  onBookmarkChange?: (messageId: number, saved: boolean) => void;
   onJumpToMessage?: (target: { convKey?: string; messageId: number }) => void;
   onSettingsChange?: (settings: Record<string, ConvSetting>) => void;
   onBlockChange?: (userId: number, blocked: boolean) => void;
@@ -80,7 +74,7 @@ export type ChatUxApi = {
   getUserNote: (userId: number) => string;
   saveUserNote: (userId: number, note: string) => Promise<void>;
   renderUserNoteBox: (userId: number) => HTMLElement;
-  loadBlocked: () => Promise<number[]>;
+  loadBlocked: () => Promise<BlockedUser[]>;
   isUserBlocked: (userId: number) => boolean;
   toggleBlockUser: (userId: number) => Promise<boolean>;
   closePopovers: () => void;
@@ -190,6 +184,7 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
       if (e.key === 'Escape') closePopovers();
     };
     window.setTimeout(() => {
+      if (activePopover !== pop) return;
       document.addEventListener('pointerdown', onDown);
       document.addEventListener('keydown', onKey);
     }, 0);
@@ -225,11 +220,12 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     const update = () => {
       const distFromBottom =
         scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight;
-      btn.classList.toggle('visible', distFromBottom > 260);
+      btn.classList.toggle('visible', distFromBottom > 180);
+      btn.inert = distFromBottom <= 180;
     };
 
     const onClick = () => {
-      scrollContainer.scrollTo({ top: scrollContainer.scrollHeight, behavior: 'smooth' });
+      scrollContainer.scrollTo({ top: scrollContainer.scrollHeight, behavior: 'auto' });
       jumpOpts?.onJump?.();
     };
 
@@ -415,9 +411,13 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     return out;
   }
 
+  let settingsVersion = 0;
+  const pendingSettings = new Map<string, Promise<ConvSetting>>();
   async function loadConvSettings(): Promise<Record<string, ConvSetting>> {
+    const version = settingsVersion;
     try {
       const res = await opts.api('/api/conversations/settings');
+      if (version !== settingsVersion || pendingSettings.size) return settingsRecord();
       const raw = res?.settings ?? res ?? {};
       convSettings.clear();
       if (Array.isArray(raw)) {
@@ -452,16 +452,27 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     return convSettings.get(convKey) ?? { muted: false, level: 'all' };
   }
 
-  async function setConvSetting(convKey: string, level: NotifyLevel): Promise<ConvSetting> {
-    const next: ConvSetting = { muted: level === 'none', level };
-    convSettings.set(convKey, next);
-    opts.onSettingsChange?.(settingsRecord());
-    try {
-      await opts.api('/api/conversations/mute', { key: convKey, muted: next.muted, level: next.level });
-    } catch (err) {
-      notify('Не удалось сохранить настройки уведомлений: ' + (err as Error).message);
-    }
-    return next;
+  // Serialize writes to each conversation so a slow response cannot undo a more recent choice.
+  function setConvSetting(convKey: string, level: NotifyLevel): Promise<ConvSetting> {
+    const write = async () => {
+      const previous = getConvSetting(convKey);
+      const next: ConvSetting = { muted: level === 'none', level };
+      settingsVersion++;
+      convSettings.set(convKey, next);
+      opts.onSettingsChange?.(settingsRecord());
+      try {
+        await opts.api('/api/conversations/mute', { key: convKey, ...next });
+        return next;
+      } catch (err) {
+        convSettings.set(convKey, previous);
+        opts.onSettingsChange?.(settingsRecord());
+        notify('Не удалось сохранить настройки уведомлений. ' + (err as Error).message);
+        return previous;
+      } finally { settingsVersion++; }
+    };
+    const job = (pendingSettings.get(convKey) ?? Promise.resolve()).then(write);
+    pendingSettings.set(convKey, job);
+    return job.finally(() => { if (pendingSettings.get(convKey) === job) pendingSettings.delete(convKey); });
   }
 
   function openMutePopover(anchor: HTMLElement, convKey: string): void {
@@ -504,11 +515,13 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
   // ---------- 4. Topbar Inbox Popover (Mentions / Unread + Bookmarks) ----------
   async function saveBookmark(messageId: number): Promise<void> {
     await opts.api('/api/bookmarks', { messageId });
+    opts.onBookmarkChange?.(messageId, true);
     notify('Сообщение добавлено в закладки');
   }
 
   async function removeBookmark(messageId: number): Promise<void> {
     await deleteRequest(`/api/bookmarks/${encodeURIComponent(String(messageId))}`);
+    opts.onBookmarkChange?.(messageId, false);
   }
 
   function openInboxPopover(anchor: HTMLElement, initialTab: 'mentions' | 'bookmarks' = 'mentions'): void {
@@ -531,61 +544,31 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     const bodyEl = pop.querySelector<HTMLElement>('.ux-inbox-body')!;
     const tabBtns = pop.querySelectorAll<HTMLButtonElement>('[data-tab]');
 
-    const renderMentions = () => {
-      const list = opts.getUnreadMentions?.() ?? [];
-      if (!list.length) {
-        bodyEl.innerHTML = `<div class="ux-inbox-empty">Нет непрочитанных упоминаний</div>`;
-        return;
-      }
-      bodyEl.innerHTML = list
-        .map(
-          (m) =>
-            `<article class="ux-inbox-card">` +
-            `<div class="ux-inbox-card-head">` +
-            `<div class="ux-inbox-card-meta"><b>${esc(m.senderName)}</b><span>в ${esc(m.convName)}</span></div>` +
-            `<div class="ux-inbox-actions">` +
-            `<button type="button" class="ux-inbox-btn" data-jump-msg="${m.id}" data-jump-conv="${esc(m.convKey)}">Перейти</button>` +
-            `</div>` +
-            `</div>` +
-            `<div class="ux-inbox-card-text">${esc(m.text)}</div>` +
-            `</article>`,
-        )
-        .join('');
-    };
-
-    const renderBookmarks = async () => {
-      bodyEl.innerHTML = `<div class="ux-inbox-empty">Загрузка закладок…</div>`;
+    // A response from a previously selected tab must not replace the current list.
+    let revision = 0;
+    const loadItems = async () => {
+      const ticket = ++revision;
+      const bookmarks = tab === 'bookmarks';
+      bodyEl.innerHTML = '<div class="ux-inbox-empty" role="status">Загружаем…</div>';
       try {
-        const res = await opts.api('/api/bookmarks');
-        const list: BookmarkItem[] = Array.isArray(res) ? res : res?.bookmarks ?? [];
-        if (!list.length) {
-          bodyEl.innerHTML = `<div class="ux-inbox-empty">Сохранённых сообщений пока нет</div>`;
-          return;
-        }
-        bodyEl.innerHTML = list
-          .map((b) => {
-            const msgId = b.messageId ?? (b as any).id;
-            const author = b.senderName || (b.sender ? `Пользователь #${b.sender}` : 'Сообщение');
-            const where = b.convName ? ` · ${b.convName}` : '';
-            const time = formatShortTime(b.created ?? b.savedAt);
-            return (
-              `<article class="ux-inbox-card" data-bm-id="${msgId}">` +
-              `<div class="ux-inbox-card-head">` +
-              `<div class="ux-inbox-card-meta"><b>${esc(author)}</b><span>${esc(where || time)}</span></div>` +
-              `<div class="ux-inbox-actions">` +
-              (b.convKey
-                ? `<button type="button" class="ux-inbox-btn" data-jump-msg="${msgId}" data-jump-conv="${esc(b.convKey)}">Перейти</button>`
-                : '') +
-              `<button type="button" class="ux-inbox-btn danger" data-del-bm="${msgId}">Удалить</button>` +
-              `</div>` +
-              `</div>` +
-              `<div class="ux-inbox-card-text">${esc(b.text || 'Вложение')}</div>` +
-              `</article>`
-            );
-          })
-          .join('');
+        const rows = await (bookmarks ? opts.loadBookmarks() : opts.loadMentions());
+        if (ticket !== revision || !pop.isConnected) return;
+        bodyEl.innerHTML = rows.map(m => `
+          <article class="ux-inbox-card" ${bookmarks ? 'data-bm-id="' + m.id + '"' : ''}>
+            <div class="ux-inbox-card-head">
+              <div class="ux-inbox-card-meta">
+                <b>${esc(m.senderName)}</b><span>${esc(m.convName)}</span>
+              </div>
+              <time>${esc(formatShortTime(m.created))}</time>
+            </div>
+            <div class="ux-inbox-card-text">${esc(m.text || 'Вложение')}</div>
+            <div class="ux-inbox-actions">
+              <button type="button" class="ux-inbox-btn" data-jump-msg="${m.id}" data-jump-conv="${esc(m.convKey)}">Перейти</button>
+              ${bookmarks ? `<button type="button" class="ux-inbox-btn danger" data-del-bm="${m.id}">Убрать из закладок</button>` : ''}
+            </div>
+          </article>`).join('') || `<div class="ux-inbox-empty">${bookmarks ? 'Сохранённых сообщений пока нет' : 'Упоминаний пока нет'}</div>`;
       } catch (err) {
-        bodyEl.innerHTML = `<div class="ux-inbox-empty">Ошибка загрузки: ${esc((err as Error).message)}</div>`;
+        if (ticket === revision) bodyEl.innerHTML = `<div class="ux-inbox-empty">${esc((err as Error).message)}</div>`;
       }
     };
 
@@ -596,8 +579,7 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
         b.classList.toggle('active', active);
         b.setAttribute('aria-selected', String(active));
       });
-      if (tab === 'mentions') renderMentions();
-      else void renderBookmarks();
+      void loadItems();
     };
 
     pop.addEventListener('click', async (e) => {
@@ -623,6 +605,7 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
         delBtn.disabled = true;
         try {
           await removeBookmark(messageId);
+          if (!delBtn.isConnected) return;
           delBtn.closest('.ux-inbox-card')?.remove();
           if (!bodyEl.querySelector('.ux-inbox-card')) {
             bodyEl.innerHTML = `<div class="ux-inbox-empty">Сохранённых сообщений пока нет</div>`;
@@ -675,8 +658,8 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
       `<div class="ux-appearance-group">` +
       `<div class="ux-appearance-label"><span>Отображение сообщений</span></div>` +
       `<div class="ux-seg">` +
-      `<button type="button" class="ux-seg-btn${currentDensity === 'cozy' ? ' active' : ''}" data-density="cozy">Уютный (Cozy)</button>` +
-      `<button type="button" class="ux-seg-btn${currentDensity === 'compact' ? ' active' : ''}" data-density="compact">Компактный (Compact)</button>` +
+      `<button type="button" class="ux-seg-btn${currentDensity === 'cozy' ? ' active' : ''}" data-density="cozy">Обычный</button>` +
+      `<button type="button" class="ux-seg-btn${currentDensity === 'compact' ? ' active' : ''}" data-density="compact">Компактный</button>` +
       `</div>` +
       `</div>` +
       `<div class="ux-appearance-group">` +
@@ -733,9 +716,9 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
 
   async function saveUserNote(userId: number, note: string): Promise<void> {
     const trimmed = note.trim();
+    await opts.api('/api/users/note', { user: userId, note: trimmed });
     if (trimmed) userNotes.set(userId, trimmed);
     else userNotes.delete(userId);
-    await opts.api('/api/users/note', { user: userId, note: trimmed });
   }
 
   function renderUserNoteBox(userId: number): HTMLElement {
@@ -743,7 +726,7 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     wrap.className = 'ux-note-box';
     wrap.innerHTML =
       `<div class="ux-note-head"><span>Заметка</span><span class="ux-note-status"></span></div>` +
-      `<textarea class="ux-note-input" placeholder="Нажмите, чтобы добавить заметку…" maxlength="500"></textarea>`;
+      `<textarea class="ux-note-input" aria-label="Личная заметка" placeholder="Добавить заметку для себя…" maxlength="500"></textarea>`;
 
     const ta = wrap.querySelector<HTMLTextAreaElement>('.ux-note-input')!;
     const status = wrap.querySelector<HTMLElement>('.ux-note-status')!;
@@ -776,14 +759,18 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     return wrap;
   }
 
-  async function loadBlocked(): Promise<number[]> {
-    try {
-      const res = await opts.api('/api/users/blocked');
-      const list = Array.isArray(res) ? res : res?.blocked ?? [];
+  let blockVersion = 0;
+  async function loadBlocked(): Promise<BlockedUser[]> {
+    const version = blockVersion;
+    const res = await opts.api('/api/users/blocked');
+    const rows = Array.isArray(res) ? res : res?.blocked ?? [];
+    const users: BlockedUser[] = rows.map((row: BlockedUser | number) =>
+      typeof row === 'number' ? { id: row, username: 'Пользователь ' + row } : row);
+    if (version === blockVersion) {
       blockedUsers.clear();
-      for (const id of list) blockedUsers.add(Number(id));
-    } catch {}
-    return [...blockedUsers];
+      for (const user of users) blockedUsers.add(user.id);
+    }
+    return users;
   }
 
   function isUserBlocked(userId: number): boolean {
@@ -794,12 +781,14 @@ export function initChatUx(opts: ChatUxOptions): ChatUxApi {
     const wasBlocked = blockedUsers.has(userId);
     if (wasBlocked) {
       await deleteRequest(`/api/users/block/${encodeURIComponent(String(userId))}`);
+      blockVersion++;
       blockedUsers.delete(userId);
       opts.onBlockChange?.(userId, false);
       notify('Пользователь разблокирован');
       return false;
     } else {
       await opts.api('/api/users/block', { user: userId });
+      blockVersion++;
       blockedUsers.add(userId);
       opts.onBlockChange?.(userId, true);
       notify('Пользователь заблокирован');

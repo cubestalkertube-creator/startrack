@@ -1,14 +1,23 @@
+import '@fontsource-variable/inter';
+import { ICON, ic } from './icons';
+import { avColor, ST_NAME } from './avatars';
 import './style.css';
+import { Outbox, mergePage, type Pending } from './delivery';
+import { bindMobileBack } from './mobile-navigation';
+import { upload } from './uploads';
+import { HistoryView } from './history-view';
+import { NetError, Realtime, requestJson, serverAddress, type HttpMethod } from './network';
 import './vice-city.css';
 import defaultRingtone from './assets/ringtone.mp3';
 import novaWave from './assets/nova_wave.png';
 import novaHelper from './assets/nova_helper.png';
 import novaCall from './assets/nova_call.png';
 import novaSleep from './assets/nova_sleep.png';
-import {
-  AudioPresets, DisconnectReason, Room, RoomEvent, Track,
-  type LocalTrackPublication, type Participant, type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication, type TrackPublication,
+import type {
+  Room, Track as LiveTrack, LocalTrackPublication, Participant, RemoteParticipant, RemoteTrack, RemoteTrackPublication, TrackPublication,
 } from 'livekit-client';
+import { bindDevices } from './devices';
+import { publishCapture, stopPendingCapture } from './capture';
 import { closePicker, emojify, isJumbo, loadEmoji, noteUsed, openPicker as openEmojiPicker, replaceCodes, suggest } from './emoji';
 import { decodeGif, encodeGif } from './gif';
 import { BUILTIN, SB_MAX_SEC, cutWav, decodeFile, playSound, preload, preview, sbVol, setSbVol, stopSounds, type SbSound } from './soundboard';
@@ -19,7 +28,7 @@ import { CURRENT_TOS_VER, openTosModal } from './tos';
 import { appCard, appCommand, fillAppCards, initApps, openApp, openApps, resetApps } from './apps';
 import { audioPlayer, bindAudio, initMedia } from './media';
 import { createSupportScreen } from './support-screen';
-import { initChatTools, resetChatTools, stopComposerTools, replyId, clearReply, replyMarkup, messageTools, receiptMarkup, bindComposerTools, bindMessageTools, observeMessages, loadReads, readEvent } from './chat-tools';
+import { initChatTools, resetChatTools, stopComposerTools, replyId, clearReply, replyMarkup, messageTools, receiptMarkup, bindComposerTools, bindMessageTools, observeMessages, loadReads, readEvent, historyVisible } from './chat-tools';
 import { applyAudioGain, disconnectAudioGain, setAudioGainSink } from './voice-gain';
 import { renderMarkdown, bindMarkdownInteractions } from './markdown';
 import { initQuickSwitcher, type QuickSwitcherApi, type QuickSwitcherItem } from './quick-switcher';
@@ -27,9 +36,15 @@ import { initChatUx, type ChatUxApi } from './chat-ux';
 import { initReactions, type ReactionsApi, type Reaction } from './reactions';
 import { initMsgEditPin, type MsgEditPinApi, type ForwardTarget } from './msg-edit-pin';
 import { initSearch, type SearchApi } from './search';
-import { initServers, type ServersController, type Server, type ServerChannel } from './servers';
+import { initServers, type ServersController, type Server, type ServerChannel, type PermKey } from './servers';
 import { initThreadsPolls, type ThreadsPollsApi, type Poll } from './threads-polls';
 import { initCallExtras, type CallExtrasApi } from './call-extras';
+import './interface.css';
+import './chat-layout.css';
+import './settings-layout.css';
+import './activities-layout.css';
+import './calls-layout.css';
+import './dialogs-layout.css';
 
 // offline — так другие видят «невидимку»
 type Status = 'online' | 'idle' | 'dnd' | 'invisible' | 'offline';
@@ -60,6 +75,8 @@ type FavGif = { hash: string; w: number | null; h: number | null };
 type Msg = {
   id: number; sender: number; recipient: number; text: string; created: number; file?: Att | null;
   album?: string | null;
+  clientId?: string;
+  forwardedFrom?: number;
   pinned_at?: number | null;
   pinned_by?: number | null;
   pinned_by_name?: string;
@@ -94,10 +111,10 @@ type Group = {
   call: number[];
 };
 // файл, который сейчас загружается на сервер; conv — беседа ('u5' — друг, 'g3' — группа)
-type Upload = { key: number; conv: string; name: string; size: number; sent: number; xhr: XMLHttpRequest; cancelled?: boolean };
 type Tab = 'online' | 'all' | 'pending' | 'add';
 declare const __APP_VERSION__: string; // версия из package.json (vite.config.ts)
 
+const localPreview = (window as any).__STARTRACK_LOCAL_PREVIEW__ === true;
 const tauri = (window as any).__TAURI_INTERNALS__; // приложение для ПК и Android (в браузере — нет)
 const $ = <T extends HTMLElement = HTMLElement>(s: string, r: ParentNode = document) => r.querySelector(s) as T;
 const esc = (s: string) =>
@@ -109,7 +126,7 @@ const store = {
 
 const verityOn = () => store.get('verity') !== '0';
 const verityPersonality = () => store.get('verity_pers') === '1';
-const mascotOn = () => store.get('mascot') !== '0';
+const mascotOn = () => store.get('mascot') === '1';
 
 // Темы оформления (в стиле Discord Nitro Color Themes)
 interface ThemeDef {
@@ -124,10 +141,11 @@ interface ThemeDef {
   light?: boolean;
 }
 
-const DEFAULT_THEME = 'vice-city';
+const DEFAULT_THEME = 'orbit';
 
 const THEMES: ThemeDef[] = [
-  { id: DEFAULT_THEME, name: 'Вайс-Сити', desc: 'Розово-персиковый закат, пальмы и неоновые огни в духе GTA VI' },
+  { id: DEFAULT_THEME, name: 'Орбита', desc: 'Графитовый фон и мягкие сиреневые акценты' },
+  { id: 'vice-city', name: 'Вайс-Сити', desc: 'Закат, пальмы и неоновые огни набережной' },
   // 1-й ряд (Своя тема + Светлые пастели)
   { id: 'custom', name: 'Своя тема', desc: 'Создайте свой собственный градиент и настройте цвета', accent: '#5865f2', mode: 'dark' },
   { id: 'mint_apple', name: 'Мятное яблоко', desc: 'Свежий салатово-мятный градиент', gradient: 'linear-gradient(135deg, #a8e6cf 0%, #b2d8d8 50%, #88d8b0 100%)', accent: '#10b981', mode: 'light' },
@@ -216,12 +234,11 @@ function applyTheme(id: string, persist = true) {
   }
 }
 
-// Один раз включаем «Вайс-Сити» и для клиентов, которые уже сохранили другую тему.
-if (store.get('viceCityThemeApplied') !== '1') {
-  store.set('theme', DEFAULT_THEME);
-  store.set('viceCityThemeApplied', '1');
-}
 applyTheme(curTheme());
+function setMotion() {
+  document.documentElement.toggleAttribute('data-reduced-motion', store.get('lessMotion') === '1');
+}
+setMotion();
 
 // Телефон (APK для Android): узкая раскладка, без демонстрации экрана и автообновления установщиком
 const ANDROID = /Android/i.test(navigator.userAgent);
@@ -231,7 +248,8 @@ const H264 = typeof RTCRtpReceiver !== 'undefined' && (RTCRtpReceiver.getCapabil
 const OS_NAME = /Windows/.test(navigator.userAgent) ? 'Windows' : 'системы';
 
 const S = {
-  server: !tauri && /^https?:$/.test(location.protocol) && !import.meta.env.DEV ? location.origin : store.get('server') || 'https://185-218-0-111.sslip.io',
+  server: (store.get('token') && store.get('tokenServer')) ||
+    (!tauri && /^https?:$/.test(location.protocol) && !import.meta.env.DEV ? location.origin : store.get('server') || 'https://185-218-0-111.sslip.io'),
   token: store.get('token') || '',
   me: null as User | null,
   friends: { friends: [] as User[], incoming: [] as User[], outgoing: [] as User[] },
@@ -246,109 +264,29 @@ const S = {
   drafts: new Map<string, string>(), // черновики в поле ввода
   unread: new Map<string, number>(), // ключ беседы -> сколько непрочитанных
   activity: new Map<string, number>(),
-  ws: null as WebSocket | null,
-  tab: 'online' as Tab, // вкладка на странице «Друзья»
+  readThrough: new Map<string, number>(),
+  previews: new Map<string, { sender: number; text: string }>(),
+  session: 0,
+  tab: 'all' as Tab, // вкладка на странице «Друзья»
   filter: '', // поиск по списку бесед
-  showProfile: store.get('profile') !== '0',
-  uploads: [] as Upload[],
+  showProfile: store.get('profile') !== '0' && matchMedia('(min-width: 1101px)').matches,
   profiles: new Map<number, Profile>(), // загруженные профили (общие друзья и группы)
   gifs: [] as FavGif[], // избранные гифки
 };
 
 // ---------- иконки и аватарки ----------
-const ICON = {
-  code: 'M8.7 6.3 3 12l5.7 5.7 1.4-1.4L5.8 12l4.3-4.3zM15.3 6.3l-1.4 1.4 4.3 4.3-4.3 4.3 1.4 1.4L21 12z',
-  minus: 'M5 11h14v2H5z',
-  logo: 'M12 4l2.16 5.61 6 .28-4.69 3.75 1.64 5.81L12 16.13l-5.11 3.32 1.64-5.81L3.84 9.89l6-.28z',
-  friends: 'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
-  addFriend: 'M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
-  gamepad: 'M21 6H3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-10 7H8v3H6v-3H3v-2h3V8h2v3h3v2zm4.5 2c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm4-3c-.83 0-1.5-.67-1.5-1.5S18.67 9 19.5 9s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z',
-  timer: 'M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C16.07 4.74 14.12 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z',
-  phone: 'M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z',
-  hangup: 'M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08c-.18-.17-.29-.42-.29-.7 0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z',
-  mic: 'M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z',
-  micOff: 'M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z',
-  headset: 'M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z',
-  headsetOff: 'M12 4c3.87 0 7 3.13 7 7v2h-2.92L21 17.92V11c0-4.97-4.03-9-9-9-1.95 0-3.76.62-5.23 1.68l1.44 1.44C9.3 4.41 10.6 4 12 4zM2.27 1.72L1 3l3.33 3.32C3.49 7.68 3 9.29 3 11v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-1.17.29-2.26.79-3.22L15 17v4h3c.3 0 .59-.06.86-.14L21 23l1.27-1.27-20-20.01z',
-  gear: 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z',
-  screen: 'M20 18c1.1 0 1.99-.9 1.99-2L22 6c0-1.11-.9-2-2-2H4c-1.11 0-2 .89-2 2v10c0 1.1.89 2 2 2H0v2h24v-2h-4zm-7-3.53v-2.19c-2.78 0-4.61.85-6 2.72.56-2.67 2.11-5.33 6-5.87V7l4 3.73-4 3.74z',
-  account: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z',
-  chat: 'M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z',
-  trash: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
-  close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
-  check: 'M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z',
-  plus: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
-  signal: 'M2 22h3v-4H2zm5 0h3v-8H7zm5 0h3V10h-3zm5 0h3V4h-3z',
-  volume: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
-  bell: 'M12 22c1.1 0 2-.9 2-2h-4c0 1.1.89 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z',
-  play: 'M8 5v14l11-7z',
-  pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
-  stop: 'M6 6h12v12H6z',
-  download: 'M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z',
-  attach: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4v2z',
-  file: 'M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z',
-  music: 'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z',
-  crown: 'M5 16L3 5l5.5 5L12 4l3.5 6L21 5l-2 11H5zm14 3c0 .6-.4 1-1 1H6c-.6 0-1-.4-1-1v-1h14v1z',
-  leave: 'M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z',
-  arrowIn: 'M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z',
-  arrowOut: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
-  edit: 'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z',
-  chevron: 'M9.29 6.71a1 1 0 0 0 0 1.41L13.17 12l-3.88 3.88a1 1 0 1 0 1.42 1.41l4.59-4.59a1 1 0 0 0 0-1.41L10.7 6.7a1 1 0 0 0-1.41.01z',
-  copy: 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z',
-  star: 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
-  starOutline: 'M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z',
-  upload: 'M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z',
-  soundboard: 'M18 11v2h4v-2h-4zm-2 6.61c.96.71 2.21 1.65 3.2 2.39.4-.53.8-1.07 1.2-1.6-.99-.74-2.24-1.68-3.2-2.4-.4.54-.8 1.08-1.2 1.61zM20.4 5.6c-.4-.53-.8-1.07-1.2-1.6-.99.74-2.24 1.68-3.2 2.4.4.53.8 1.07 1.2 1.6.96-.72 2.21-1.65 3.2-2.4zM4 9c-1.1 0-2 .9-2 2v2c0 1.1.9 2 2 2h1v4h2v-4h1l5 3V6L8 9H4zm11.5 3c0-1.33-.58-2.53-1.5-3.35v6.69c.92-.81 1.5-2.01 1.5-3.34z',
-  youtube: 'M10 15l5.19-3L10 9v6m11.56-7.83c.13.47.22 1.1.28 1.9.07.8.1 1.49.1 2.09L22 12c0 2.19-.16 3.8-.44 4.83-.25.9-.83 1.48-1.73 1.73-.47.13-1.33.22-2.65.28-1.3.07-2.49.1-3.59.1L12 19c-4.19 0-6.8-.16-7.83-.44-.9-.25-1.48-.83-1.73-1.73-.13-.47-.22-1.1-.28-1.9-.07-.8-.1-1.49-.1-2.09L2 12c0-2.19.16-3.8.44-4.83.25-.9.83-1.48 1.73-1.73.47-.13 1.33-.22 2.65-.28 1.3-.07 2.49-.1 3.59-.1L12 5c4.19 0 6.8.16 7.83.44.9.25 1.48.83 1.73 1.73z',
-  fs: 'M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z',
-  fsExit: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z',
-  pip: 'M19 7h-8v6h8V7zm2-4H3c-1.1 0-2 .9-2 2v14c0 1.1.9 1.98 2 1.98h18c1.1 0 2-.88 2-1.98V5c0-1.1-.9-2-2-2zm0 16.01H3V4.98h18v14.03z',
-  chevronDown: 'M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z',
-  chevronUp: 'M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z',
-  more: 'M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
-  reply: 'M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z',
-  eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
-  eyeOff: 'M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z',
-  search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
-  clock: 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z',
-  skip: 'M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z',
-  queue: 'M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z',
-  image: 'M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z',
-  shield: 'M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z',
-  lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z',
-  palette: 'M12 2C6.49 2 2 6.49 2 12c0 4.41 3.59 8 8 8 .55 0 1-.45 1-1 0-.24-.09-.46-.24-.63-.16-.17-.26-.41-.26-.67 0-.55.45-1 1-1h1.5c4.14 0 7.5-3.36 7.5-7.5C20.5 5.51 16.69 2 12 2zm-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 8 6.5 8 8 8.67 8 9.5 7.33 11 6.5 11zm3-4C8.67 7 8 6.33 8 5.5S8.67 4 9.5 4s1.5.67 1.5 1.5S10.33 7 9.5 7zm5 0c-.83 0-1.5-.67-1.5-1.5S13.67 4 14.5 4s1.5.67 1.5 1.5S15.33 7 14.5 7zm3 4c-.83 0-1.5-.67-1.5-1.5S16.67 8 17.5 8s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z',
-  pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5v6l1 1 1-1v-6h5v-2l-2-2z',
-  thread: 'M21 6h-2v9H6v2c0 .55.45 1 1 1h11l4 4V7c0-.55-.45-1-1-1zm-4 6V3c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v14l4-4h10c.55 0 1-.45 1-1z',
-  inbox: 'M19 3H4.99c-1.11 0-1.98.89-1.98 2L3 19c0 1.1.88 2 1.99 2H19c1.1 0 2-.9 2-2V5c0-1.11-.9-2-2-2zm0 12h-4c0 1.66-1.35 3-3 3s-3-1.34-3-3H4.99V5H19v10z',
-  poll: 'M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z',
-  camera: 'M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z',
-  cameraOff: 'M21 6.5l-4 4V7c0-.55-.45-1-1-1H9.82L21 17.18V6.5zM3.27 2L2 3.27 4.73 6H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.21 0 .39-.08.54-.18L19.73 21 21 19.73 3.27 2z',
-  bellOff: 'M20 18.69L7.84 6.14 5.27 3.49 4 4.76l2.8 2.8v.01c-.52.99-.8 2.16-.8 3.42v5l-2 2v1h13.73l2 2L21 19.72l-1-1.03zM12 22c1.11 0 2-.89 2-2h-4c0 1.11.89 2 2 2zm6-7.32V11c0-3.08-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68c-.15.03-.29.08-.42.12-.1.03-.2.07-.3.11h-.01c-.01 0-.01 0-.02.01-.23.09-.46.2-.68.31 0 0-.01 0-.01.01L18 14.68z',
-  ptt: 'M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm-1 1.93c-3.94-.49-7-3.85-7-7.93h2c0 3.31 2.69 6 6 6s6-2.69 6-6h2c0 4.08-3.06 7.44-7 7.93V19h4v2H8v-2h4v-3.07z',
-  tag: 'M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58.55 0 1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41 0-.55-.23-1.06-.59-1.42zM5.5 7C4.67 7 4 6.33 4 5.5S4.67 4 5.5 4 7 4.67 7 5.5 6.33 7 5.5 7z',
-  ban: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z',
-  chevronLeft: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
-  chevronRight: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
-  mute: 'M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27l4.73 4.73H4v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73 4.27 3zM12 4L9.91 6.09 12 8.18V4z',
-};
-const ic = (n: keyof typeof ICON, s = 20) =>
-  `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
-
-const AV_COLORS = ['#5865f2', '#3ba55c', '#faa61a', '#ed4245', '#eb459e', '#00a8fc', '#9b59b6', '#757e8a'];
-const avColor = (id: number) => AV_COLORS[(Number.isFinite(id) ? id : 0) % AV_COLORS.length];
 // аватарка/баннер на сервере или ещё не сохранённая картинка из редактора профиля (blob:)
 const imgUrl = (name: string) => name.startsWith('blob:') ? name : `${S.server}/api/avatars/${name}`;
 // как в Discord: везде отображаемое имя, ник — в профиле
 const uname = (u: User) => u.display || u.username;
-const ST_NAME: Record<Status, string> = { online: 'В сети', idle: 'Неактивен', dnd: 'Не беспокоить', invisible: 'Невидимый', offline: 'Не в сети' };
 // Свой статус — выбранный (пока нет связи с сервером — «не в сети»), чужой — какой прислал сервер
 function stOf(u: User): Status {
-  if (u.id === S.me?.id) return S.ws?.readyState === WebSocket.OPEN ? S.me.status || 'online' : 'offline';
+  if (u.id === S.me?.id) return socket.connected ? S.me.status || 'online' : 'offline';
   return u.status || (u.online ? 'online' : 'offline');
 }
 // status — показать значок статуса в углу
 function avatar(u: User, size: number, status = false) {
-  const inner = u.avatar ? `<img src="${esc(imgUrl(u.avatar))}" alt="" draggable="false">` : esc(([...u.username][0] || '?').toUpperCase());
+  const inner = u.avatar ? `<img src="${esc(imgUrl(u.avatar))}" alt="" draggable="false">` : esc(([...uname(u)][0] || '?').toUpperCase());
   return `<span class="av" style="--s:${size}px;--c:${avColor(u.id)}">${inner}${status ? `<i class="st ${stOf(u)}"></i>` : ''}</span>`;
 }
 const bannerStyle = (u: User) =>
@@ -387,6 +325,13 @@ function isGroupMuted(g: Group, target: User | number = S.me?.id || 0): boolean 
   const m = g.members?.find((u) => u.id === uid);
   return !!(m && Number(m.muted_until) > Date.now());
 }
+function canChannel(perm: PermKey) {
+  const id = srv?.getActiveServerId();
+  return !!(id && srv?.can(id, perm));
+}
+function canWriteGroup(g: Group) {
+  return !isGroupMuted(g) && (g.perms?.send_messages !== false || isGroupAdmin(g));
+}
 function groupMuteRemaining(target: Group | number | undefined, uid = S.me?.id): string {
   let until = 0;
   if (typeof target === 'number') {
@@ -415,7 +360,24 @@ let callExtras: CallExtrasApi | null = null;
 let detachJump: (() => void) | null = null;
 let detachAc: (() => void) | null = null;
 let detachRx: (() => void) | null = null;
-let bookmarkedIds = new Set<string>();
+const bookmarkedIds = new Set<string>();
+let bookmarksVersion = 0;
+function updateBookmark(id: string | number, saved: boolean) {
+  bookmarksVersion++;
+  if (saved) bookmarkedIds.add(String(id));
+  else bookmarkedIds.delete(String(id));
+}
+async function loadBookmarkIds() {
+  const session = S.session, version = ++bookmarksVersion;
+  try {
+    const result = await api('/api/bookmarks?ids=1');
+    if (session !== S.session || bookmarksVersion !== version) return;
+    const ids = result.ids ?? result.bookmarks?.map((b: { messageId: number }) => b.messageId);
+    if (!Array.isArray(ids)) return;
+    bookmarkedIds.clear();
+    for (const id of ids) bookmarkedIds.add(String(id));
+  } catch { /* The inbox can retry when opened. */ }
+}
 
 // Открытая беседа: ключ для S.msgs/S.unread, адресат для запросов и имя для подсказок
 function conv() {
@@ -447,42 +409,23 @@ function toast(text: string, onClick?: () => void) {
   toastTimer = window.setTimeout(() => t.classList.remove('show'), onClick ? 7000 : 3500);
 }
 
-// Сетевая ошибка (сервер недоступен), а не ответ сервера с ошибкой
-class NetError extends Error {}
-
-// retries: сколько раз повторить при сетевой ошибке (через VPN соединение иногда «залипает»)
-async function api(path: string, body?: unknown, timeoutMs = 15000, retries = 0): Promise<any> {
-  let r: Response;
+async function request(path: string, method: HttpMethod, body?: unknown, timeoutMs?: number, retries?: number) {
+  const { token, server, session } = S;
+  const current = () => session === S.session && server === S.server && token === S.token;
   try {
-    r = await fetch(S.server + path, {
-      method: body ? 'POST' : 'GET',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.token },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    return await requestJson(server + path, token, method, body, timeoutMs, retries, current);
   } catch (err) {
-    if (retries > 0) return api(path, body, timeoutMs, retries - 1);
-    const timeout = (err as Error).name === 'TimeoutError';
-    throw new NetError(timeout
-      ? `Сервер не ответил за ${timeoutMs / 1000} секунд.`
-      : `Не удалось связаться с сервером (${(err as Error).message}).`);
+    if ((err as { status?: number }).status === 401 && current() && S.me) logout();
+    throw err;
   }
-  const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && S.me) logout();
-  if (!r.ok) throw Object.assign(new Error(data.error || 'Ошибка сервера: HTTP ' + r.status), { status: r.status });
-  return data;
 }
 
-async function apiDelete(path: string, timeoutMs = 15000): Promise<any> {
-  const r = await fetch(S.server + path, {
-    method: 'DELETE',
-    headers: { Authorization: 'Bearer ' + S.token },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && S.me) logout();
-  if (!r.ok) throw Object.assign(new Error(data.error || 'Ошибка сервера: HTTP ' + r.status), { status: r.status });
-  return data;
+function api(path: string, body?: unknown, timeoutMs?: number, retries?: number): Promise<any> {
+  return request(path, body === undefined ? 'GET' : 'POST', body, timeoutMs, retries);
+}
+
+function apiDelete(path: string, timeoutMs?: number) {
+  return request(path, 'DELETE', undefined, timeoutMs);
 }
 
 const NET_HINT = 'Проверьте интернет. Если включён VPN, прокси или антивирус с веб-защитой — попробуйте отключить его или добавить Startrack в исключения.';
@@ -492,29 +435,33 @@ let authMode: 'login' | 'register' = 'login';
 
 function renderAuth(error = '') {
   const reg = authMode === 'register';
+  const passwordField = (name: string, label: string, placeholder: string) => `
+      <label for="auth-${name}">${label}
+        <span class="password-field"><input id="auth-${name}" name="${name}" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${placeholder}" required>
+        <button type="button" data-reveal="auth-${name}" aria-label="Показать пароль" aria-pressed="false">${ic('eye', 19)}</button></span></label>`;
   $('#root').innerHTML = `
     <div class="auth-bg">
     <form class="auth" novalidate>
       <div class="auth-logo">${ic('logo', 28)}Startrack</div>
-      <h1>${reg ? 'Создать учётную запись' : 'С возвращением!'}</h1>
-      <p class="hint">${reg ? 'Придумайте ник и пароль — и можно звать друзей.' : 'Мы так рады видеть вас снова!'}</p>
-      <label><span>Ник <i>*</i></span><input name="username" autocomplete="username" maxlength="32" spellcheck="false" placeholder="${reg ? '2–32 символа: буквы, цифры, _ . -' : ''}"></label>
-      <label><span>Пароль <i>*</i></span><input name="password" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? 'не меньше 6 символов' : ''}"></label>
-      ${reg ? '<label><span>Повторите пароль <i>*</i></span><input name="password2" type="password" autocomplete="new-password"></label>' : ''}
+      <h1>${reg ? 'Создать аккаунт' : 'С возвращением'}</h1>
+      <p class="hint">${reg ? 'Выберите ник, по которому вас найдут друзья.' : 'Войдите, чтобы продолжить общение.'}</p>
+      <label>Ник<input name="username" autocomplete="username" autocapitalize="none" maxlength="32" spellcheck="false" required placeholder="${reg ? 'От 2 до 32 символов' : 'Ваш ник в Startrack'}"></label>
+      ${passwordField('password', 'Пароль', reg ? 'Не менее 6 символов' : 'Введите пароль')}
+      ${reg ? passwordField('password2', 'Повторите пароль', 'Ещё раз') : ''}
       ${reg ? `
         <label class="tos-check-row">
           <input type="checkbox" name="tos_agreed" id="authTosAgreed">
-          <span>Согласен с <a class="tos-link" id="authTosLink">Пользовательским соглашением</a> <i>*</i></span>
+          <span>Согласен с <a href="#" class="tos-link" id="authTosLink">пользовательским соглашением</a></span>
         </label>
       ` : ''}
-      <button class="submit">${reg ? 'Продолжить' : 'Вход'}</button>
-      <div class="status"></div>
-      <div class="err">${esc(error)}</div>
+      <button class="submit" type="submit">${reg ? 'Зарегистрироваться' : 'Войти'} ${ic('arrowIn', 18)}</button>
+      <div class="status" role="status"></div>
+      <div class="err" role="alert">${esc(error)}</div>
       <p class="alt">${reg
-        ? '<a data-mode="login">Уже зарегистрированы?</a>'
-        : 'Нужна учётная запись? <a data-mode="register">Зарегистрироваться</a>'}</p>
+        ? 'Уже есть аккаунт? <button type="button" data-mode="login">Войти</button>'
+        : 'Нет аккаунта? <button type="button" data-mode="register">Зарегистрироваться</button>'}</p>
       <details><summary>Подключение <span class="srv"><span class="dot"></span><span class="srvtxt">проверяю…</span></span></summary>
-        <label>Адрес сервера<input name="server" value="${esc(S.server)}" spellcheck="false"></label>
+        <label>Адрес сервера<input name="server" value="${esc(S.server)}" spellcheck="false" ${localPreview ? 'readonly' : ''}></label>
         <button type="button" class="btn sec sm" id="chk">Проверить связь</button>
       </details>
     </form>
@@ -522,19 +469,40 @@ function renderAuth(error = '') {
   const f = $<HTMLFormElement>('.auth');
   const status = (text: string) => ($('.status', f).innerHTML = text ? `<span class="spin"></span>${esc(text)}` : '');
   const fail = (text: string) => { status(''); $('.err', f).textContent = text; };
-  const serverInput = () => String(new FormData(f).get('server')).trim().replace(/\/+$/, '');
+  const selectServer = () => {
+    try {
+      S.server = serverAddress(String(new FormData(f).get('server')));
+      store.set('server', S.server);
+      return true;
+    } catch {
+      $('.auth details').setAttribute('open', '');
+      fail('Укажите адрес сервера, например https://chat.example.com');
+      return false;
+    }
+  };
 
   f.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => (b.onclick = () => {
+    if ($<HTMLButtonElement>('.submit', f).disabled) return;
+    const name = $<HTMLInputElement>('[name=username]', f).value;
     authMode = b.dataset.mode as typeof authMode;
     renderAuth();
+    $<HTMLInputElement>('.auth [name=username]').value = name;
   }));
-  $('#chk', f).onclick = () => { S.server = serverInput(); store.set('server', S.server); checkServer(); };
+  f.querySelectorAll<HTMLButtonElement>('[data-reveal]').forEach((b) => (b.onclick = () => {
+    const input = $<HTMLInputElement>('#' + b.dataset.reveal, f);
+    const reveal = input.type === 'password';
+    input.type = reveal ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(reveal));
+    b.setAttribute('aria-label', reveal ? 'Скрыть пароль' : 'Показать пароль');
+    b.innerHTML = ic(reveal ? 'eyeOff' : 'eye', 19);
+  }));
+  $('#chk', f).onclick = () => { if (!$<HTMLButtonElement>('.submit', f).disabled && selectServer()) void checkServer(); };
   $('#authTosLink', f)?.addEventListener('click', (e) => {
     e.preventDefault();
     openTosModal({ mandatory: false });
   });
   checkServer();
-  $<HTMLInputElement>('input[name=username]', f).focus();
+  if (!narrow.matches && !matchMedia('(pointer: coarse)').matches) $<HTMLInputElement>('input[name=username]', f).focus({ preventScroll: true });
 
   f.onsubmit = async (e) => {
     e.preventDefault();
@@ -549,10 +517,10 @@ function renderAuth(error = '') {
       if (password !== fd.get('password2')) return fail('Пароли не совпадают.');
       if (!fd.get('tos_agreed')) return fail('Для создания аккаунта необходимо согласиться с Пользовательским соглашением.');
     }
-    S.server = serverInput();
-    store.set('server', S.server);
     const btn = $<HTMLButtonElement>('.submit', f);
+    if (btn.disabled || !selectServer()) return;
     btn.disabled = true;
+    $<HTMLInputElement>('[name=server]', f).disabled = true;
     status(reg ? 'Создаю аккаунт…' : 'Вхожу…');
     try {
       const r = await api('/api/' + authMode, {
@@ -560,12 +528,15 @@ function renderAuth(error = '') {
         password,
         ...(reg ? { tos_agreed: true } : {}),
       });
+      if (!f.isConnected) return;
       status('Готово, загружаю…');
+      store.set('tokenServer', S.server);
       S.token = r.token;
       store.set('token', r.token);
       start(r.user);
     } catch (err) {
       btn.disabled = false;
+      $<HTMLInputElement>('[name=server]', f).disabled = false;
       fail(err instanceof NetError ? `${err.message} Адрес: ${S.server}. ${NET_HINT}` : (err as Error).message);
     }
   };
@@ -579,8 +550,9 @@ async function checkServer() {
   box.querySelector('.srvtxt')!.textContent = 'проверяю…';
   const t0 = performance.now();
   let ok = false;
-  try { ok = (await api('/health', undefined, 8000)).ok === true; } catch {}
-  if (!document.body.contains(box)) return;
+  const host = S.server;
+  try { ok = (await requestJson(host + '/health', '', 'GET', undefined, 5000, 0)).ok === true; } catch {}
+  if (!document.body.contains(box) || host !== S.server) return;
   box.className = 'srv ' + (ok ? 'ok' : 'bad');
   box.querySelector('.srvtxt')!.textContent = ok
     ? `сервер доступен, ${Math.round(performance.now() - t0)} мс`
@@ -599,8 +571,22 @@ function logout() {
   closePop();
   closePicker();
   closeGifPicker();
+  socket.stop();
+  S.session++;
   S.token = '';
   S.me = null;
+  S.friends = { friends: [], incoming: [], outgoing: [] };
+  S.filter = '';
+  S.tab = 'all';
+  S.profiles.clear();
+  S.gifs = [];
+  clearAllStaged();
+  outbox.clear();
+  syncing.clear();
+  historyChanges.clear();
+  streamResize.disconnect();
+  syncErrors.clear();
+  S.previews.clear();
   S.peer = null;
   S.gid = 0;
   S.channelId = '';
@@ -612,6 +598,8 @@ function logout() {
   S.drafts.clear();
   S.unread.clear();
   S.activity.clear();
+  S.readThrough.clear();
+  unreadMarker = null;
   bookmarkedIds.clear();
   detachJump?.(); detachJump = null;
   detachAc?.(); detachAc = null;
@@ -629,25 +617,33 @@ function logout() {
   resetVerity();
   resetApps();
   store.set('token', '');
-  const ws = S.ws;
-  S.ws = null;
-  ws?.close();
+  store.set('tokenServer', '');
   renderAuth();
 }
 
 // ---------- main ----------
 function start(me: User) {
+  S.session++;
   S.me = me;
+  outbox.restore(S.server + '/' + me.id, S.drafts);
   $('#root').innerHTML = `
+    <div class="link-banner" id="link-banner" role="status" hidden>
+      <span></span><button data-retry type="button">Повторить</button>
+    </div>
     <div class="app">
-      <nav class="rail" id="rail"></nav>
+      <nav class="rail" id="rail" aria-label="Серверы и сообщения"></nav>
       <aside class="side">
         <div id="side-home">
-          <div class="side-top"><input id="find" placeholder="Найти беседу" spellcheck="false"></div>
+          <div class="side-top">
+            <div class="side-find">${ic('search', 17)}<input id="find" type="search" placeholder="Найти беседу" aria-label="Найти беседу" spellcheck="false">
+              <button data-act="quick" title="Быстрый переход (Ctrl+K)" aria-label="Быстрый переход"><kbd>Ctrl K</kbd>${ic('chevronDown', 17)}</button>
+            </div>
+          </div>
           <div class="side-list">
-            <div class="nav-item" id="navfr" data-act="home">${ic('friends', 24)}<span>Друзья</span><span class="pill" id="reqn" hidden></span></div>
-            <div class="nav-item" data-act="apps">${ic('code', 24)}<span>Мои приложения</span></div>
-            <div class="dm-head"><span>Личные сообщения</span><button class="ibtn sm" data-act="gnew" title="Создать группу">${ic('plus', 16)}</button></div>
+            <button class="nav-item" id="navfr" data-act="home">${ic('friends')}<span>Друзья</span><span class="pill" id="reqn" hidden></span></button>
+            <button class="nav-item" data-act="apps">${ic('apps')}<span>Приложения</span></button>
+            <div id="assistant-nav"></div>
+            <div class="dm-head"><span>Сообщения</span><button class="ibtn" data-act="gnew" title="Создать группу" aria-label="Создать группу">${ic('plus', 19)}</button></div>
             <div id="flist"></div>
           </div>
         </div>
@@ -666,10 +662,15 @@ function start(me: User) {
     const b = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
     if (b) act(b);
   };
-  $<HTMLInputElement>('#find').oninput = (e) => { S.filter = (e.target as HTMLInputElement).value.trim().toLowerCase(); renderDmList(); };
+  const find = $<HTMLInputElement>('#find');
+  find.oninput = () => { S.filter = find.value.trim().toLowerCase(); renderDmList(); };
+  find.onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) document.querySelector<HTMLElement>('#flist .dm')?.click();
+    if (e.key === 'Escape') { find.value = S.filter = ''; renderDmList(); }
+  };
   // перетаскивание файлов в открытую беседу
   const chat = $('#chat');
-  const hasFiles = (e: DragEvent) => !!conv() && !!e.dataTransfer?.types.includes('Files');
+  const hasFiles = (e: DragEvent) => !!conv() && !!document.getElementById('attach') && !!e.dataTransfer?.types.includes('Files');
   chat.ondragenter = (e) => {
     if (!hasFiles(e)) return;
     chat.dataset.drop = `Отправить файлы ${S.peer ? '' : 'в '}${conv()!.name}`;
@@ -688,7 +689,10 @@ function start(me: User) {
     api, me: () => S.me!.id, conv, messages: () => S.msgs.get(convKey()) || [],
     name: (id) => { const u = userById(id); return u ? uname(u) : 'Пользователь ' + id; }, esc, icon: (n, s) => ic(n as keyof typeof ICON, s), toast,
     server: () => S.server, token: () => S.token, upload: uploadFile,
-    onRead: (key) => { S.unread.delete(key); renderFriends(); },
+    onRead: confirmRead,
+    action: act,
+    jump: jumpToMsg,
+    onSent: receiveSent,
     extraTools: (m) => reactions ? reactions.renderQuickReactBar(String(m.id)) : '',
     extraMenuItems: (m) => {
       const items: { id: string; label: string; danger?: boolean; onClick: () => void }[] = [];
@@ -702,7 +706,7 @@ function start(me: User) {
           },
         });
       }
-      if (msgEditPin && m.sender === S.me?.id && !m.kind) {
+      if (msgEditPin && m.sender === S.me?.id && !m.kind && !m.poll && !!m.text) {
         items.push({
           id: 'edit',
           label: 'Редактировать',
@@ -712,18 +716,25 @@ function start(me: User) {
           },
         });
       }
-      if (msgEditPin && !m.kind) {
+      if (m.channel && msgEditPin && !m.kind && canChannel('PIN_MESSAGES')) {
         items.push({
           id: 'pin',
           label: m.pinned ? 'Открепить' : 'Закрепить',
           onClick: () => { void msgEditPin?.togglePin(String(m.id), !m.pinned); },
         });
       }
-      if (tp && !m.kind && (S.gid || S.channelId)) {
+      if (tp && !m.kind && (S.gid || S.channelId) && (m.threadId || document.getElementById('send'))) {
         items.push({
           id: 'thread',
           label: 'Открыть ветку',
-          onClick: () => { void tp?.openThread({ messageId: String(m.id) }); },
+          onClick: async () => {
+            // The menu can outlive the cached row while the full page arrives.
+            const key = convKey();
+            if (!m.threadId) await syncing.get(key)?.done;
+            const current = findMsgById(m.id);
+            if (!current || convKey() !== key) return;
+            void tp?.openThread({ messageId: String(m.id), threadId: current.msg.threadId });
+          },
         });
       }
       if (msgEditPin && !m.kind) {
@@ -737,19 +748,26 @@ function start(me: User) {
           id: 'bookmark',
           label: isSaved ? 'Убрать из закладок' : 'В закладки',
           onClick: () => {
-            void msgEditPin?.toggleBookmark(String(m.id), !isSaved).then((saved) => {
-              if (saved) bookmarkedIds.add(String(m.id));
-              else bookmarkedIds.delete(String(m.id));
-            });
+            void msgEditPin?.toggleBookmark(String(m.id), !isSaved);
           },
         });
       }
       return items;
     },
   });
+  let appsFromList = false;
   initApps({
     api, esc, ic: (n, s) => ic(n as keyof typeof ICON, s), toast,
     server: () => S.server, token: () => S.token,
+    onEnter: () => {
+      appsFromList = narrow.matches && !document.querySelector('.app.m-main');
+      stopComposerTools();
+      mpane(true);
+    },
+    onReturn: () => {
+      if (appsFromList && narrow.matches) mpane(false);
+      if (conv()) observeMessages();
+    },
     share: (command) => {
       if (verityOpen() || !conv()) return false;
       const ta = document.querySelector<HTMLTextAreaElement>('#send textarea');
@@ -759,12 +777,12 @@ function start(me: User) {
   });
   initFeatureModules();
   initVerity({
-    api, toast, esc, ic, emojify, linkify, stamp, back: BACK,
+    api, toast, esc, ic, emojify, linkify, stamp, back: BACK, enterSends,
     me: () => ({ name: uname(S.me!), avatar: (size) => avatar(S.me!, size) }),
     setTheme: (id) => applyTheme(id ?? curTheme(), false),
     os: () => ANDROID ? 'Android' : OS_NAME === 'Windows' ? 'Windows' : 'Linux',
     isEnabled: () => verityOn(),
-    pc: !ANDROID && tauri ? tauri : null,
+    pc: !ANDROID && tauri && !localPreview ? tauri : null,
     hasPersonality: () => verityPersonality(),
     setPersonality: (on: boolean) => {
       store.set('verity_pers', on ? '1' : '0');
@@ -777,13 +795,10 @@ function start(me: User) {
   renderFriends();
   renderChat();
   renderUserbar();
-  connectWs();
-  syncServerRingtone();
-  loadGifs();
-  srv?.loadServers().catch(() => {});
-  chatUx?.loadConvSettings().catch(() => {});
-  chatUx?.loadNotes().catch(() => {});
-  chatUx?.loadBlocked().catch(() => {});
+  $('#link-banner [data-retry]').onclick = () => socket.retryNow();
+  socket.start();
+  loadDirectory();
+  void syncServerRingtone();
   if (!me.tos_ver || me.tos_ver < CURRENT_TOS_VER) {
     openTosModal({
       mandatory: true,
@@ -826,39 +841,40 @@ function findMsgById(msgId: string | number): { key: string; msg: Msg } | null {
   return null;
 }
 
-function jumpToMessage(msgId: string, targetConvKey?: string) {
-  const scrollAndFlash = () => {
-    const el = document.querySelector<HTMLElement>(`#msgs [data-mid="${msgId}"]`);
-    if (el) {
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      el.animate([{ background: 'rgba(88, 101, 242, 0.35)' }, { background: 'transparent' }], { duration: 1400 });
-      return true;
-    }
-    return false;
-  };
+async function jumpToMessage(msgId: string, targetConvKey?: string) {
+  const session = S.session;
   if (targetConvKey && targetConvKey !== convKey()) {
-    if (targetConvKey.startsWith('u')) {
-      const u = friend(Number(targetConvKey.slice(1)));
-      if (u) void openChat(u).then(() => setTimeout(scrollAndFlash, 150));
-      return;
-    }
-    if (targetConvKey.startsWith('g')) {
-      const g = group(Number(targetConvKey.slice(1)));
-      if (g) void openGroup(g.id).then(() => setTimeout(scrollAndFlash, 150));
-      return;
-    }
-    if (targetConvKey.startsWith('c')) {
-      const cid = targetConvKey.slice(1);
-      for (const s of srv?.getServers() || []) {
-        const ch = s.channels.find((c) => c.id === cid);
-        if (ch) {
-          void srv?.selectServer(s.id, ch.id).then(() => setTimeout(scrollAndFlash, 200));
-          return;
-        }
-      }
-    }
+    const id = targetConvKey.slice(1);
+    const user = targetConvKey.startsWith('u') && friend(Number(id));
+    const g = targetConvKey.startsWith('g') && group(Number(id));
+    const server = targetConvKey.startsWith('c') && srv?.getServers().find(s => s.channels.some(ch => ch.id === id));
+    if (user) await openChat(user);
+    else if (g) await openGroup(g.id);
+    else if (server) await srv?.selectServer(server.id, id);
+    else return toast('Нет доступа к этой беседе');
+    if (session !== S.session || convKey() !== targetConvKey) return;
   }
-  if (!scrollAndFlash()) toast('Сообщение выше в истории или не найдено');
+  return jumpToMsg(Number(msgId));
+}
+
+function inboxItem(m: Msg) {
+  const key = msgKey(m);
+  const g = m.grp ? group(m.grp) : undefined;
+  const channel = m.channel && srv?.getServers().flatMap(s => s.channels).find(ch => ch.id === m.channel);
+  const sender = userById(m.sender);
+  return {
+    id: m.id, convKey: key,
+    convName: m.channel ? '#' + (channel ? channel.name : 'канал') : m.grp ? (g ? gname(g) : 'Группа') : '@' + userNameOf(key.slice(1)),
+    senderName: sender ? uname(sender) : m.sname || userNameOf(m.sender),
+    text: msgPreviewText(m), created: m.created,
+  };
+}
+
+function mentionsMe(text: string) {
+  if (!S.me) return false;
+  const name = S.me.username.toLowerCase();
+  return !!text.toLowerCase().match(/(?<![\p{L}\d_.-])@[\p{L}\d_.-]+/gu)
+    ?.some(n => n === '@' + name || [name, 'everyone', 'here'].includes(n.slice(1).replace(/\.+$/, '')));
 }
 
 function normalizeChannelMsg(raw: any, channelId: string): Msg {
@@ -873,6 +889,9 @@ function normalizeChannelMsg(raw: any, channelId: string): Msg {
     kind: raw.kind ?? null,
     sname: raw.sname ?? raw.senderName ?? undefined,
     reply: raw.reply ?? null,
+    clientId: raw.clientId,
+    forwardedFrom: raw.forwardedFrom,
+    album: raw.album ?? null,
     edited: raw.edited ?? null,
     pinned: !!raw.pinned,
     reactions: Array.isArray(raw.reactions) ? raw.reactions : undefined,
@@ -885,24 +904,36 @@ function normalizeChannelMsg(raw: any, channelId: string): Msg {
 function initFeatureModules() {
   srv = initServers({
     server: () => S.server,
-    token: () => S.token,
+    request,
     me: () => S.me,
     toast,
     avatarUrl: imgUrl,
+    compact: () => narrow.matches,
     onOpenHome: () => {
       S.channelId = '';
       renderSidebar();
       goHome();
     },
     onOpenServer: () => {
+      stopTyping();
+      closeVerity();
+      resetApps();
       S.peer = null;
       S.gid = 0;
+      S.channelId = '';
+      if (!srv?.getActiveChannel()) {
+        stopComposerTools();
+        search?.destroy();
+        $('#topbar').innerHTML = BACK + '<div class="tb-title">Каналы</div>';
+        $('#profile').hidden = true;
+        $('#chat').innerHTML = '<div class="home-empty">Выберите текстовый или голосовой канал</div>';
+        syncCallBox();
+        mpane(false);
+      }
       renderSidebar();
       renderRail();
     },
-    onSelectChannel: (server, channel) => {
-      void openChannel(server, channel);
-    },
+    onSelectChannel: openChannel,
     onJoinVoiceChannel: (server, channel) => {
       void startVoiceChannelCall(server, channel);
     },
@@ -913,30 +944,18 @@ function initFeatureModules() {
       if (uid === S.me?.id) openSelfPop(anchor);
       else openUserPop(uid, anchor);
     },
-    onChannelMessage: (channelId, raw) => {
-      const m = normalizeChannelMsg(raw, channelId);
-      const key = 'c' + channelId;
-      S.activity.set(key, Math.max(S.activity.get(key) || 0, m.id));
-      if (S.msgs.has(key) && !S.msgs.get(key)!.some((x) => x.id === m.id)) {
-        S.msgs.get(key)!.push(m);
-      }
-      if (convKey() === key) {
-        renderMessages();
-        srv?.markChannelRead(channelId);
-      } else if (m.sender !== S.me?.id && S.me?.status !== 'dnd') {
-        const setting = chatUx?.getConvSetting(key);
-        if (!setting?.muted) sfx('message');
-      }
-      renderRail();
-      if (srv?.isInServer()) renderSidebar();
-    },
-    onUnauthorized: () => logout(),
+    onChannelMessage: (channelId, raw) => receiveMessage(normalizeChannelMsg(raw, channelId)),
     onStateChange: () => {
       renderRail();
       renderSidebar();
       if (srv?.isInServer()) {
-        renderTop();
-        renderProfile();
+        if (S.channelId && srv.getActiveChannelId() === S.channelId && document.getElementById('msgs')
+            && !!document.getElementById('send') !== canChannel('SEND_MESSAGES')) {
+          renderChat();
+        } else {
+          renderTop();
+          renderProfile();
+        }
       }
     },
     activeVoiceChannelId: () => C.channelId || null,
@@ -959,27 +978,35 @@ function initFeatureModules() {
     toast,
     openEmojiPicker: (anchor, onPick) => openEmojiPicker(anchor, onPick),
     onReactionsChange: (msgId, rx) => {
+      rememberChange(msgId, { reactions: rx });
       const found = findMsgById(msgId);
       if (found) found.msg.reactions = rx;
     },
   });
 
   msgEditPin = initMsgEditPin({
-    api,
+    api, enterSends,
+    onEditEnd: () => renderMessages({ scroll: 'preserve' }),
+    canUnpin: () => !S.channelId || canChannel('PIN_MESSAGES'),
     apiDelete,
     server: () => S.server,
     token: () => S.token,
     me: () => S.me!.id,
     getMessages: () => S.msgs.get(convKey()) || [],
-    getForwardTargets: (): ForwardTarget[] => {
+    onForwarded: msg => {
+      if (S.me?.id === msg.sender) receiveMessage(msg.channel ? normalizeChannelMsg(msg, msg.channel) : msg);
+    },
+    getForwardTargets: (hasFile): ForwardTarget[] => {
       const out: ForwardTarget[] = [];
       for (const u of S.friends.friends) {
         out.push({ type: 'dm', id: u.id, name: uname(u), subtitle: '@' + u.username, avatarUrl: u.avatar ? imgUrl(u.avatar) : null });
       }
       for (const g of S.groups) {
+        if (!canWriteGroup(g) || (hasFile && g.perms?.send_media === false && !isGroupAdmin(g))) continue;
         out.push({ type: 'group', id: g.id, name: gname(g), subtitle: `${g.members.length} уч.` });
       }
       for (const s of srv?.getServers() || []) {
+        if (!srv?.can(s.id, 'SEND_MESSAGES')) continue;
         for (const ch of s.channels) {
           if (ch.type === 'text') out.push({ type: 'channel', id: ch.id, name: '#' + ch.name, subtitle: s.name });
         }
@@ -992,21 +1019,36 @@ function initFeatureModules() {
     jumpToMessage: (msgId) => jumpToMessage(msgId),
     toast,
     onEdited: (msgId, text, edited) => {
+      rememberChange(msgId, { text, edited });
+      for (const [key, pins] of S.pins) {
+        const pin = pins.find(p => p.id === Number(msgId));
+        if (!pin) continue;
+        Object.assign(pin, { text, edited });
+        if (key === convKey()) renderPinBar();
+      }
       const found = findMsgById(msgId);
       if (found) {
         found.msg.text = text;
         found.msg.edited = edited;
+        const rows = S.msgs.get(found.key)!;
+        for (const row of rows) if (row.reply?.id === Number(msgId)) row.reply.text = text;
+        cacheMsgs(found.key, rows);
+        if (S.activity.get(found.key) === Number(msgId)) {
+          setPreview(found.key, found.msg);
+          renderDmList();
+        }
         if (found.key === convKey()) renderMessages();
       }
     },
     onPinChange: (msgId, pinned) => {
+      rememberChange(msgId, { pinned });
       const found = findMsgById(msgId);
-      if (found) found.msg.pinned = pinned;
+      if (found) {
+        found.msg.pinned = pinned;
+        if (found.msg.channel && found.key === convKey()) renderMessages({ scroll: 'preserve' });
+      }
     },
-    onBookmarkChange: (msgId, saved) => {
-      if (saved) bookmarkedIds.add(msgId);
-      else bookmarkedIds.delete(msgId);
-    },
+    onBookmarkChange: updateBookmark,
   });
 
   search = initSearch({
@@ -1030,7 +1072,11 @@ function initFeatureModules() {
   });
 
   tp = initThreadsPolls({
-    api,
+    api, enterSends,
+    canWrite: () => S.channelId ? canChannel('SEND_MESSAGES') : !!(S.gid && group(S.gid) && canWriteGroup(group(S.gid)!)),
+    canArchive: thread => Number(thread.creator) === S.me?.id
+      || (!!thread.group && group(Number(thread.group))?.owner === S.me?.id)
+      || (!!thread.channel && canChannel('MANAGE_THREADS')),
     me: () => S.me!.id,
     name: userNameOf,
     avatar: (id, size = 32) => avatar(userById(Number(id)) ?? { id: Number(id), username: '?' }, size),
@@ -1044,18 +1090,31 @@ function initFeatureModules() {
       return { id: m.id, sender: m.sender, text: m.text, created: m.created, sname: m.sname, group: m.grp, channel: m.channel ?? undefined };
     },
     onThreadUpdate: (thread) => {
+      rememberChange(thread.messageId, { threadId: thread.id, threadCount: thread.messageCount ?? thread.count ?? 0 });
       const found = findMsgById(thread.messageId);
       if (found) {
         found.msg.threadId = thread.id;
         found.msg.threadCount = thread.messageCount ?? thread.count ?? found.msg.threadCount ?? 1;
+        cacheMsgs(found.key, S.msgs.get(found.key)!);
         if (found.key === convKey()) renderMessages();
       }
     },
+    // A poll is its own message. Older servers send only poll_created.
+    onPollCreated: (poll) => {
+      if (!poll.messageId || !poll.creator || !S.me || findMsgById(poll.messageId)) return;
+      receiveMessage({
+        id: Number(poll.messageId), sender: Number(poll.creator), recipient: Number(poll.peer ?? 0),
+        grp: poll.group ? Number(poll.group) : undefined, channel: poll.channel ? String(poll.channel) : null,
+        text: poll.question, created: poll.created ?? Date.now(), poll,
+      });
+    },
     onPollUpdate: (poll) => {
       if (poll.messageId) {
+        rememberChange(poll.messageId, { poll });
         const found = findMsgById(poll.messageId);
         if (found) {
           found.msg.poll = poll;
+          cacheMsgs(found.key, S.msgs.get(found.key)!);
           return;
         }
       }
@@ -1104,28 +1163,26 @@ function initFeatureModules() {
       }
       return out;
     },
-    getUnreadMentions: () => {
-      if (!S.me) return [];
-      const meLower = S.me.username.toLowerCase();
-      const out: { id: number; convKey: string; convName: string; senderName: string; text: string; created?: number; unread?: boolean }[] = [];
-      for (const [key, list] of S.msgs) {
-        for (const m of list) {
-          if (m.sender === S.me.id || !m.text) continue;
-          const lower = m.text.toLowerCase();
-          if (lower.includes('@' + meLower) || lower.includes('@everyone') || lower.includes('@here')) {
-            const cName = key.startsWith('u') ? '@' + userNameOf(key.slice(1))
-              : key.startsWith('g') ? (group(Number(key.slice(1))) ? gname(group(Number(key.slice(1)))!) : 'Группа')
-              : '#' + (srv?.getServers().flatMap((s) => s.channels).find((c) => c.id === key.slice(1))?.name || 'канал');
-            out.push({
-              id: m.id, convKey: key, convName: cName,
-              senderName: userNameOf(m.sender), text: m.text, created: m.created,
-              unread: (S.unread.get(key) || 0) > 0,
-            });
-          }
-        }
+    loadMentions: async () => {
+      const session = S.session;
+      try {
+        const { mentions }: { mentions: Msg[] } = await api('/api/mentions');
+        if (S.session !== session) return [];
+        return mentions.map(inboxItem);
+      } catch (err) {
+        if (S.session !== session) return [];
+        const local = [...S.msgs.values()].flat().filter(m => m.sender !== S.me?.id && mentionsMe(m.text));
+        if (!local.length) throw err;
+        return local.sort((a, b) => b.id - a.id).slice(0, 50).map(inboxItem);
       }
-      return out.sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 50);
     },
+    loadBookmarks: async () => {
+      const session = S.session;
+      const { bookmarks }: { bookmarks: { message: Msg; savedAt: number }[] } = await api('/api/bookmarks');
+      if (S.session !== session) return [];
+      return bookmarks.map(row => ({ ...inboxItem(row.message), savedAt: row.savedAt }));
+    },
+    onBookmarkChange: updateBookmark,
     onJumpToMessage: ({ convKey: ck, messageId }) => jumpToMessage(String(messageId), ck),
     onSettingsChange: () => { renderTop(); renderDmList(); },
     onBlockChange: () => { renderProfile(); },
@@ -1172,16 +1229,39 @@ function initFeatureModules() {
       return items;
     },
     onOpenSearch: () => search?.focus(),
+    onOpenSettings: () => openSettings('account'),
     onCycleConv: (dir) => cycleConversation(dir),
     onToggleMute: () => { void setMute(!(C.selfMute || C.deaf)); },
     onToggleDeafen: () => setDeaf(!C.deaf),
   });
 
   callExtras = initCallExtras({
-    getRoom: () => C.room,
+    getRoom: () => C.room?.state === 'connected' ? C.room : null,
     isMuted: () => C.selfMute,
     isDeafened: () => C.deaf,
     isServerMuted: () => !!S.me?.voiceMuted,
+    onMissingMic: () => {
+      if (!C.micId || !C.room) return false;
+      C.micId = '';
+      store.set('micId', '');
+      return true;
+    },
+    onMicFailure: error => {
+      const local = C.room?.localParticipant;
+      // Failing to mute must never leave a live track transmitting.
+      if (local?.isMicrophoneEnabled) local.getTrackPublication(Track.Source.Microphone)?.track?.stop();
+      C.selfMute = true;
+      callExtras?.releasePtt(true);
+      toast(error.name === 'NotAllowedError' ? 'Разрешите доступ к микрофону в настройках сайта или устройства.'
+        : 'Микрофон недоступен. Проверьте устройство в разделе «Голос и видео».');
+      syncVoiceChannelState();
+      renderCall();
+    },
+    onPttChange: active => {
+      document.getElementById('talk-btn')?.classList.toggle('on', active);
+      syncVoiceChannelState();
+    },
+    onVoiceModeChange: () => { syncVoiceChannelState(); renderCall(); },
     toast,
     onCameraChange: () => {
       syncVoiceChannelState();
@@ -1191,29 +1271,15 @@ function initFeatureModules() {
 }
 
 function cycleConversation(dir: -1 | 1) {
-  if (srv?.isInServer()) {
-    const s = srv.getActiveServer();
-    const chans = (s?.channels || []).filter((c) => c.type === 'text');
-    if (!chans.length) return;
-    const idx = chans.findIndex((c) => c.id === S.channelId);
-    const next = chans[(idx + dir + chans.length) % chans.length];
-    if (next) srv.selectChannel(next.id);
-    return;
-  }
-  const list: Array<{ kind: 'g' | 'u'; id: number }> = [
-    ...S.groups.map((g) => ({ kind: 'g' as const, id: g.id })),
-    ...S.friends.friends.map((u) => ({ kind: 'u' as const, id: u.id })),
-  ];
-  if (!list.length) return;
-  const curIdx = S.gid
-    ? list.findIndex((x) => x.kind === 'g' && x.id === S.gid)
-    : S.peer
-      ? list.findIndex((x) => x.kind === 'u' && x.id === S.peer!.id)
-      : -1;
-  const next = list[(curIdx + dir + list.length) % list.length];
-  if (!next) return;
-  if (next.kind === 'g') void openGroup(next.id);
-  else { const u = friend(next.id); if (u) void openChat(u); }
+  // Follow the displayed order, including filtered chats and expanded categories.
+  const inServer = srv?.isInServer();
+  const selector = inServer ? '[data-ch-open][data-ch-type="text"]' : '#flist > .dm';
+  const items = [...document.querySelectorAll<HTMLElement>(selector)].filter(el => !el.closest('.srv-cat.collapsed'));
+  if (!items.length) return;
+  const index = items.findIndex(el => el.classList.contains(inServer ? 'active' : 'sel'));
+  const next = index < 0 ? (dir === 1 ? 0 : items.length - 1) : (index + dir + items.length) % items.length;
+  items[next].scrollIntoView({ block: 'nearest' });
+  items[next].click();
 }
 
 function markdownOpts() {
@@ -1250,6 +1316,8 @@ function renderSidebar() {
 
 async function act(b: HTMLElement) {
   const id = Number(b.dataset.id);
+  const anchor = openMenu?.menu.contains(b) ? openMenu.trigger : b;
+  if (anchor !== b) closeMenu();
   // кнопка во всплывающем профиле: сделали дело — профиль закрываем
   if (b.closest('.pop, .pop-sub') && b.dataset.act !== 'statusmenu') closePop();
   switch (b.dataset.act) {
@@ -1273,13 +1341,21 @@ async function act(b: HTMLElement) {
       } catch (err) { toast((err as Error).message); }
       return;
     }
+    case 'messages': goHome(); return mpane(!narrow.matches);
+    case 'quick': return quickSwitcher?.open();
     case 'home': goHome(); return mpane(true);
+    case 'chat-menu': return toggleMenu(b, $('#chat-menu'));
+    case 'composer-menu': return toggleMenu(b, $('#composer-menu'));
+    case 'chat-search': return search?.focus();
     case 'verity':
       if (!verityOn()) return;
+      stopTyping();
+      stopComposerTools();
+      streamResize.disconnect();
       resetApps();
+      S.channelId = '';
       S.peer = null;
       S.gid = 0;
-      clearStaged();
       openVerity();
       mpane(true);
       return renderFriends();
@@ -1320,7 +1396,12 @@ async function act(b: HTMLElement) {
       return;
     }
     case 'tab': S.tab = b.dataset.tab as Tab; goHome(); return mpane(true);
-    case 'back': return mpane(false);
+    case 'back':
+      if (verityOpen() && compactProfile.matches && !$('#profile').hidden) return toggleVeritySide();
+      if (S.showProfile && compactProfile.matches && conv()) {
+        S.showProfile = false; renderTop(); return renderProfile();
+      }
+      return mpane(false);
     case 'open': { const u = friend(id); return u && openChat(u); }
     case 'call': {
       const u = friend(id);
@@ -1334,6 +1415,7 @@ async function act(b: HTMLElement) {
       return;
     case 'pinmsg': {
       const m = S.msgs.get(convKey())?.find((x) => x.id === id);
+      if (m?.channel) return void msgEditPin?.togglePin(String(m.id), !m.pinned);
       const pinned = !(m?.pinned_at);
       try { await api('/api/messages/pin', { id, pinned }); } catch (err) { toast((err as Error).message); }
       return;
@@ -1344,13 +1426,16 @@ async function act(b: HTMLElement) {
     }
     case 'pins': {
       const target = currentConvTarget();
-      if (target && (target.channel || b.classList.contains('tb-btn'))) {
-        void msgEditPin?.openPinsPopover(b, target);
+      if (target?.channel) {
+        void msgEditPin?.openPinsPopover(anchor, target);
         return;
       }
       return openPinnedModal();
     }
     case 'jumpmsg': return jumpToMsg(id);
+    case 'retry-history': { const c = conv(); return c && syncConv(c, true); }
+    case 'retry-send': return outbox.retry(b.dataset.pending!);
+    case 'discard-send': return outbox.discard(b.dataset.pending!);
     case 'loadmore': { const c = conv(); return c && loadOlderMsgs(c); }
     case 'gopen': return group(id) && openGroup(id);
     case 'gcall':
@@ -1375,7 +1460,7 @@ async function act(b: HTMLElement) {
     }
     case 'profile':
       S.showProfile = !S.showProfile;
-      store.set('profile', S.showProfile ? '1' : '0');
+      if (!compactProfile.matches) store.set('profile', S.showProfile ? '1' : '0');
       renderTop();
       return renderProfile();
     case 'accept': case 'remove':
@@ -1387,7 +1472,7 @@ async function act(b: HTMLElement) {
     case 'mic': return setMute(!(C.selfMute || C.deaf));
     case 'deaf': return setDeaf(!C.deaf);
     case 'screen': return C.room && toggleScreen();
-    case 'sb': return openSoundboard(b);
+    case 'sb': return openSoundboard(anchor);
     case 'yt': return startWatch();
     case 'party': return joinParty(convKey());
     case 'pjoin': return joinParty(convKey());
@@ -1399,7 +1484,7 @@ async function act(b: HTMLElement) {
       return u && openChat(u);
     }
     case 'together': return together({ src: b.dataset.src as Item['src'], id: b.dataset.id!, title: b.dataset.title || titles.get(b.dataset.src + ':' + b.dataset.id) || 'Видео', by: S.me ? uname(S.me) : '' });
-    case 'apps': stopComposerTools(); mpane(true); return openApps();
+    case 'apps': return openApps();
     case 'appopen': return openApp(b.dataset.app!);
     case 'lkplay': return floatPlay(b.dataset.src as 'yt' | 'sp', b.dataset.id!, Number(b.dataset.t) || 0);
     case 'vidopen': {
@@ -1439,60 +1524,109 @@ async function act(b: HTMLElement) {
       }
       return openViewer(f, list);
     }
-    case 'upcancel': {
-      const up = S.uploads.find((u) => u.key === id);
-      if (up) { up.cancelled = true; up.xhr.abort(); finishUpload(up); }
-      return;
-    }
     case 'threads': {
-      if (S.channelId) void tp?.openThreadsList({ channel: S.channelId }, b);
-      else if (S.gid) void tp?.openThreadsList({ group: String(S.gid) }, b);
+      if (S.channelId) void tp?.openThreadsList({ channel: S.channelId }, anchor);
+      else if (S.gid) void tp?.openThreadsList({ group: String(S.gid) }, anchor);
       return;
     }
     case 'mute': {
       const ck = convKey();
-      if (ck) chatUx?.openMutePopover(b, ck);
+      if (ck) chatUx?.openMutePopover(anchor, ck);
       return;
     }
-    case 'inbox': return chatUx?.openInboxPopover(b);
+    case 'inbox': return chatUx?.openInboxPopover(anchor);
     case 'cam': return void callExtras?.toggleCamera();
-    case 'cammenu': return void callExtras?.openCameraMenu(b);
-    case 'ptt': return callExtras?.openPttPopover(b);
-    case 'cstats': return callExtras?.toggleStatsPopover(b, C.room);
+    case 'cammenu': return void callExtras?.openCameraMenu(anchor);
+    case 'ptt': return callExtras?.openPttPopover(anchor);
+    case 'cstats': return callExtras?.toggleStatsPopover(anchor, C.room);
+    case 'call-more': {
+      const menu = $('#call-options');
+      toggleMenu(b, menu);
+      if (!menu.classList.contains('expanded')) return;
+      const pos = b.getBoundingClientRect();
+      const x = Math.min(innerWidth - menu.offsetWidth - 10, pos.right - menu.offsetWidth / 2);
+      const y = pos.top > menu.offsetHeight + 16 ? pos.top - menu.offsetHeight - 8 : pos.bottom + 8;
+      menu.style.left = Math.max(10, x) + 'px';
+      menu.style.top = Math.max(10, Math.min(innerHeight - menu.offsetHeight - 10, y)) + 'px';
+      return;
+    }
     case 'blockuser': {
-      if (!id || id === S.me?.id) return;
-      void chatUx?.toggleBlockUser(id).then(() => {
+      if (!id || id === S.me?.id || !chatUx) return;
+      const blocked = chatUx.isUserBlocked(id);
+      const person = userById(id);
+      const name = person ? uname(person) : 'пользователя';
+      if (!blocked && !await confirmDlg('Заблокировать ' + name + '?', 'Снять блокировку можно в разделе «Безопасность».', 'Заблокировать')) return;
+      try {
+        await chatUx.toggleBlockUser(id);
         renderProfile();
         if (document.querySelector('.dlg-bg.fullpf')) void openFullProfile(id);
-      });
+      } catch (err) { toast((err as Error).message); }
       return;
     }
     case 'vchannel': {
       if (!C.channelId) return;
-      for (const s of srv?.getServers() || []) {
-        if (s.channels.some((ch) => ch.id === C.channelId)) {
-          void srv?.selectServer(s.id);
-          return;
-        }
-      }
-      return;
+      const server = srv?.getServers().find(s => s.channels.some(ch => ch.id === C.channelId));
+      if (server) return showVoiceChannel(server, C.channelId);
+      return toast('Голосовой канал недоступен');
     }
   }
 }
 
 // На узком экране (телефон) видна одна половина: список бесед или открытая беседа.
 // Открытие беседы — шаг в истории, поэтому системная кнопка «Назад» возвращает к списку.
-const narrow = matchMedia('(max-width: 760px)');
-const BACK = `<button class="tb-back" data-act="back" title="Назад">${ic('arrowOut', 24)}</button>`;
+const narrow = matchMedia('(max-width: 760px), (max-width: 1000px) and (max-height: 520px)');
+const compactProfile = matchMedia('(max-width: 1100px)');
+const BACK = `<button class="tb-back" data-act="back" title="Назад" aria-label="Назад">${ic('arrowOut', 22)}</button>`;
+compactProfile.addEventListener('change', () => {
+  S.showProfile = !compactProfile.matches && store.get('profile') !== '0';
+  if (S.me && conv()) { renderTop(); renderProfile(); }
+});
+const backLayers: [string, () => void][] = [
+  ['.qs-overlay', () => quickSwitcher?.close()],
+  ['.dlg-bg', closeDlg],
+  ['.pop', closePop],
+  ['.t-menu', closeTileMenu],
+  ['.gif-pop', closeGifPicker],
+  ['.emo-pop', closePicker],
+  ['.sb-pop', closeSoundboard],
+  ['.lightbox', () => closeViewer()],
+  ['.srv-modal-bg', () => srv?.closeModal()],
+  ['.ux-pop', () => chatUx?.closePopovers()],
+  ['.tp-drawer-backdrop', () => tp?.closeThread()],
+  ['.tp-threads-pop', () => tp?.closeThreadsList()],
+  ['.tp-modal-backdrop', () => document.querySelector<HTMLElement>('[data-tp-poll-cancel]')?.click()],
+  ['.sticker-overlay', () => document.querySelector<HTMLElement>('.sticker-overlay [data-s="close"]')?.click()],
+  ['.mep-modal-overlay', () => document.querySelector<HTMLElement>('[data-fwd-close]')?.click()],
+  ['.mep-pins-pop', () => document.querySelector<HTMLElement>('[data-pins-close]')?.click()],
+];
+const layerSelector = backLayers.map(([selector]) => selector).join(',');
+function mobileOverlay() {
+  // Popovers and dialogs are mounted directly on body, in opening order.
+  const top = [...document.body.children].reverse().find(el => el.matches(layerSelector));
+  if (top) return backLayers.find(([selector]) => top.matches(selector))![1];
+  return document.querySelector('#layer .settings') ? () => closeSettings() : null;
+}
+
+function dismissChatPanel() {
+  if (openMenu?.menu.isConnected) closeMenu();
+  else if (document.querySelector('.srch-wrap.searching, .srch-panel.open')) search?.close();
+  else if (document.getElementById('app-room')) document.querySelector<HTMLElement>('[data-app-action="close"]')?.click();
+  else if (verityOpen() && !$('#profile').hidden) toggleVeritySide();
+  else if (S.showProfile && conv()) {
+    S.showProfile = false;
+    renderTop();
+    renderProfile();
+  } else return false;
+  return true;
+}
+const syncMobileBack = bindMobileBack(narrow, mobileOverlay, dismissChatPanel);
 function mpane(main: boolean) {
   const app = document.querySelector('.app');
-  if (narrow.matches) S.showProfile = false; // на телефоне профиль закрыл бы весь чат — только по кнопке
+  if (compactProfile.matches) S.showProfile = false;
   if (!app || app.classList.contains('m-main') === main) return;
-  if (!main && history.state?.mpane) return history.back(); // popstate сам покажет список
   app.classList.toggle('m-main', main);
-  if (main && narrow.matches) history.pushState({ mpane: 1 }, '');
+  syncMobileBack();
 }
-window.addEventListener('popstate', () => document.querySelector('.app')?.classList.remove('m-main'));
 
 function goHome() {
   stopTyping();
@@ -1540,9 +1674,9 @@ async function loadGroups() {
   if (!S.gid) return;
   const g = group(S.gid);
   if (g) {
-    const blockedNow = isGroupMuted(g) || (!g.perms?.send_messages && !isGroupAdmin(g));
+    const blockedNow = !canWriteGroup(g);
     const wasBlocked = !!document.querySelector('.composer-blocked');
-    const cantMediaNow = !g.perms?.send_media && !isGroupAdmin(g);
+    const cantMediaNow = g.perms?.send_media === false && !isGroupAdmin(g);
     const hasAttachBtn = !!document.getElementById('attach');
     if (blockedNow !== wasBlocked || (!blockedNow && hasAttachBtn === cantMediaNow)) {
       renderChat();
@@ -1565,7 +1699,7 @@ function renderFriends() {
   $('#navfr').classList.toggle('sel', !conv() && !(verityOn() && verityOpen()));
   renderDmList();
   renderRail();
-  if (!conv()) return renderHome();
+  if (!conv()) { if (!srv?.isInServer()) renderHome(); return; }
   renderTop();
   renderProfile();
   renderCallPreview();
@@ -1578,31 +1712,45 @@ function renderDmList() {
   const has = (s: string) => !S.filter || s.toLowerCase().includes(S.filter);
   const groups = S.groups.filter((g) => has(gname(g)));
   const list = S.friends.friends.filter((u) => has(u.username) || has(uname(u)));
-  const vRow = verityOn() ? verityRow(S.filter) : '';
-  $('#flist').innerHTML = vRow + (groups.map((g) => {
+  const preview = (key: string, fallback: string) => {
+    const draft = S.drafts.get(key)?.trim();
+    const msg = S.previews.get(key);
+    const queue = outbox.list(key);
+    const attention = queue.some(item => item.state === 'failed') ? 'Не отправлено' : queue.length ? 'Отправка…' : '';
+    if (attention) return `<small class="dm-draft">${attention}</small>`;
+    if (convKey() !== key && stagedByChat.get(key)?.length) return '<small class="dm-draft">Черновик · Вложение</small>';
+    if (draft && convKey() !== key) return `<small class="dm-draft">Черновик${store.get('chatPreviews') !== '0' ? ' · ' + esc(draft) : ''}</small>`;
+    if (!msg || store.get('chatPreviews') === '0') return fallback;
+    const prefix = msg.sender === S.me?.id ? 'Вы: ' : key[0] === 'g' && msg.sender ? userNameOf(msg.sender) + ': ' : '';
+    return `<small>${esc(prefix + msg.text.replace(/[*_~`]/g, '').replace(/\s+/g, ' '))}</small>`;
+  };
+  $('#assistant-nav').innerHTML = verityOn() ? verityRow(S.filter) : '';
+  const badge = (key: string, n: number) => chatUx?.getConvSetting(key).muted
+    ? `<span class="dm-silent" title="Без звука">${ic('bellOff', 15)}</span>${unreadPill(n)}` : unreadPill(n);
+  $('#flist').innerHTML = (groups.map((g) => {
     const unread = S.unread.get('g' + g.id) || 0;
     const sub = C.state !== 'idle' && C.gid === g.id ? `<small class="incall">${ic('volume', 12)}В звонке</small>`
       : g.call.length ? `<small class="incall">${ic('volume', 12)}Звонок: ${g.call.length}</small>`
-      : `<small>${g.members.length} ${plural(g.members.length, 'участник', 'участника', 'участников')}</small>`;
+      : preview('g' + g.id, `<small>${g.members.length} ${plural(g.members.length, 'участник', 'участника', 'участников')}</small>`);
     return `
-      <div class="dm ${S.gid === g.id ? 'sel' : ''} ${unread ? 'unread' : ''}" data-act="gopen" data-id="${g.id}">
-        ${gavatar(g, 32)}
-        <div class="dm-n"><span>${esc(gname(g))}</span>${sub}</div>
-        ${unreadPill(unread)}
-      </div>`;
+      <button class="dm ${S.gid === g.id ? 'sel' : ''} ${unread ? 'unread' : ''}" data-act="gopen" data-id="${g.id}">
+        ${gavatar(g, 38)}
+        <span class="dm-n"><span>${esc(gname(g))}</span>${sub}</span>
+        ${badge('g' + g.id, unread)}
+      </button>`;
   }).join('') + list.map((u) => {
     const unread = S.unread.get('u' + u.id) || 0;
     const inCall = C.state !== 'idle' && !C.gid && C.peer?.id === u.id;
     // под именем, как в Discord, — свой статус
     const sub = inCall ? `<small class="incall">${ic('volume', 12)}В звонке</small>` : directCalls.get(u.id)?.length ? `<small class="incall">${ic('volume', 12)}Можно присоединиться</small>` : playing(u) ? `<small>${gameLine(u)}</small>`
-      : u.custom && u.online ? `<small>${emojify(u.custom)}</small>` : '';
+      : preview('u' + u.id, `<small>${u.custom && u.online ? emojify(u.custom) : ST_NAME[stOf(u)]}</small>`);
     return `
-      <div class="dm ${S.peer?.id === u.id ? 'sel' : ''} ${unread ? 'unread' : ''}" data-act="open" data-id="${u.id}">
-        ${avatar(u, 32, true)}
-        <div class="dm-n"><span>${esc(uname(u))}</span>${sub}</div>
-        ${unreadPill(unread)}
-      </div>`;
-  }).join('') || `<div class="muted">${S.filter ? 'Никого не нашлось' : 'Пока никого — добавьте друга'}</div>`);
+      <button class="dm ${S.peer?.id === u.id ? 'sel' : ''} ${unread ? 'unread' : ''}" data-act="open" data-id="${u.id}">
+        ${avatar(u, 38, true)}
+        <span class="dm-n"><span>${esc(uname(u))}</span>${sub}</span>
+        ${badge('u' + u.id, unread)}
+      </button>`;
+  }).join('') || `<div class="dm-empty">${S.filter ? 'Бесед не найдено' : 'Здесь появятся ваши чаты.'}<button type="button" data-act="tab" data-tab="add">${ic('addFriend', 16)}Добавить друга</button></div>`);
   const box=$('#flist');
   [...box.querySelectorAll<HTMLElement>(':scope > .dm')].sort((a,b)=>{
     const key=(el:HTMLElement)=>(el.dataset.act==='gopen'?'g':'u')+el.dataset.id;
@@ -1630,14 +1778,14 @@ function renderRail() {
   const unread = [...S.unread].filter(([key]) => key !== ck);
   const inServer = !!srv?.isInServer();
   rail.innerHTML = `
-    <div class="ri ${!inServer ? 'sel' : ''}"><button class="rb home" data-act="home" title="Личные сообщения">${ic('logo', 28)}</button></div>
+    <div class="ri ${!inServer ? 'sel' : ''}"><button class="rb home" data-act="messages" aria-label="Личные сообщения" title="Личные сообщения">${ic('logo', 25)}</button></div>
     ${ck && (callG || C.peer) ? `<div class="ri">${callG ? btn(ck, `<span class="rb-voice">${ic('volume', 12)}</span>`)
       : `<button class="rb" data-act="open" data-id="${C.peer!.id}" title="${esc(uname(C.peer!))} — звонок">${avatar(C.peer!, 48)}<span class="rb-voice">${ic('volume', 12)}</span></button>`}</div>` : ''}
     ${unread.map(([key, n]) => { const b = btn(key, `<span class="rb-badge">${n > 99 ? '99+' : n}</span>`); return b && `<div class="ri dot">${b}</div>`; }).join('')}
     <div class="rail-sep"></div>
     <div id="rail-servers"></div>
     <div class="rail-sep"></div>
-    <div class="ri"><button class="rb add" data-act="tab" data-tab="add" title="Добавить в друзья">${ic('plus', 24)}</button></div>
+    <div class="ri"><button class="rb rail-inbox" data-act="inbox" title="Входящие и закладки">${ic('inbox', 22)}</button></div>
     ${U.version ? `<div class="ri"><button class="rb add upd" data-act="update" title="Доступно обновление ${esc(U.version)} — нажмите, чтобы установить">${ic('download', 24)}</button></div>` : ''}`;
   const rs = document.getElementById('rail-servers');
   if (rs && srv) srv.renderRailItems(rs);
@@ -1647,14 +1795,14 @@ function renderUserbar() {
   const box = document.getElementById('userbar');
   if (!box || !S.me) return;
   const muted = C.selfMute || C.deaf || !!S.me?.voiceMuted;
-  const online = S.ws?.readyState === WebSocket.OPEN;
+  const online = socket.connected;
   // как в Discord: при наведении вместо статуса — ник
   box.innerHTML = `
-    <div class="ub-me" data-act="me">${avatar(S.me, 32, true)}
-      <div class="ub-n"><b>${esc(uname(S.me))}</b><span class="ub-st">${online ? S.me.custom ? emojify(S.me.custom) : ST_NAME[stOf(S.me)] : 'Подключение…'}</span><span class="ub-u">${esc(S.me.username)}</span></div></div>
+    <button class="ub-me" data-act="me" title="Профиль и статус">${avatar(S.me, 36, true)}
+      <div class="ub-n"><b>${esc(uname(S.me))}</b><span class="ub-st">${online ? S.me.custom ? emojify(S.me.custom) : ST_NAME[stOf(S.me)] : linkText()}</span><span class="ub-u">@${esc(S.me.username)}</span></div></button>
     <button class="ibtn ${muted ? 'red' : ''}" data-act="mic" title="${muted ? 'Включить микрофон' : 'Выключить микрофон'}">${ic(muted ? 'micOff' : 'mic')}</button>
     <button class="ibtn ${C.deaf ? 'red' : ''}" data-act="deaf" title="${C.deaf ? 'Включить звук' : 'Отключить звук'}">${ic(C.deaf ? 'headsetOff' : 'headset')}</button>
-    <button class="ibtn" data-act="settings" title="Настройки пользователя">${ic('gear')}</button>`;
+    <button class="ibtn" data-act="settings" title="Настройки пользователя (Ctrl+,)" aria-label="Настройки пользователя">${ic('gear')}</button>`;
 }
 
 // Горизонтальная прокрутка полосы вкладок (Друзья, Настройки на телефоне): свайп пальцем, перетаскивание мышью и колёсико
@@ -1704,14 +1852,15 @@ function hScroll(el: HTMLElement | null, prevLeft = 0) {
 
 // ---------- страница «Друзья» ----------
 function renderHome() {
+  search?.destroy();
   if (verityOn() && verityOpen()) return renderVerity();
   const { friends, incoming, outgoing } = S.friends;
   const prevScroll = document.querySelector<HTMLElement>('.tb-tabs')?.scrollLeft ?? 0;
   const tab = (t: Tab, title: string, n = 0) =>
-    `<button class="tb-tab ${S.tab === t ? 'sel' : ''} ${t === 'add' ? 'add' : ''}" data-act="tab" data-tab="${t}">${title}${n ? `<span class="pill">${n}</span>` : ''}</button>`;
+    `<button class="tb-tab ${S.tab === t ? 'sel' : ''} ${t === 'add' ? 'add' : ''}" data-act="tab" data-tab="${t}" aria-pressed="${S.tab === t}" ${t === 'add' ? 'aria-label="Добавить друга"' : ''}>${title}${n ? `<span class="pill">${n}</span>` : ''}</button>`;
   $('#topbar').innerHTML = `
-    ${BACK}<div class="tb-title">${ic('friends', 24)}<b>Друзья</b></div><span class="tb-div"></span>
-    <nav class="tb-tabs">${tab('online', 'В сети')}${tab('all', 'Все')}${tab('pending', 'Ожидание', incoming.length)}${tab('add', 'Добавить в друзья')}</nav>`;
+    ${BACK}<div class="tb-title">${ic('friends', 21)}<b>Друзья</b></div><span class="tb-div"></span>
+    <nav class="tb-tabs" aria-label="Друзья">${tab('all', 'Все')}${tab('online', 'В сети')}${tab('pending', 'Заявки', incoming.length)}${tab('add', ic('addFriend', 17) + '<span>Добавить друга</span>')}</nav>`;
   hScroll(document.querySelector<HTMLElement>('.tb-tabs'), prevScroll);
   $('#profile').hidden = true;
   const chat = $('#chat');
@@ -1721,39 +1870,45 @@ function renderHome() {
     chat.innerHTML = `
       <div class="fpage">
         <div class="addbox">
-          <h2>Добавить в друзья</h2>
-          <p>Вы можете добавить друзей по их нику в Startrack.</p>
-          <form id="addf"><input placeholder="Введите ник друга" maxlength="32" spellcheck="false"><button class="btn">Отправить запрос дружбы</button></form>
-          <div id="addmsg"></div>
+          <h2>Добавить друга</h2>
+          <p>Укажите ник друга в Startrack. Он увидит приглашение в разделе «Заявки».</p>
+          <form id="addf"><input aria-label="Ник друга" placeholder="Ник друга" maxlength="33" spellcheck="false" autocapitalize="none"><button class="btn">Отправить заявку</button></form>
+          <div id="addmsg" role="status"></div>
         </div>
-        ${mascotOn()
-          ? `<div class="mascot-empty"><img src="${novaHelper}" class="nova-mascot-img" alt="Нова" draggable="false"><p class="set-hint">Добавьте друзей по нику — и можно переписываться и созваниваться.</p></div>`
-          : `<div class="home-empty">${ic('addFriend', 96)}<p>Добавьте друзей — и можно переписываться и созваниваться.</p></div>`}
+        ${mascotOn() ? `<div class="mascot-empty"><img src="${novaHelper}" class="nova-mascot-img" alt="Нова" draggable="false"></div>` : ''}
       </div>`;
     const f = $<HTMLFormElement>('#addf');
     const inp = $<HTMLInputElement>('input', f);
-    const msg = (text: string, ok: boolean) => { f.className = ok ? 'ok' : 'bad'; $('#addmsg').className = ok ? 'ok' : 'bad'; $('#addmsg').textContent = text; };
+    const feedback = $('#addmsg', chat);
+    const submit = $<HTMLButtonElement>('button', f);
+    const msg = (text: string, ok: boolean) => {
+      f.className = feedback.className = ok ? 'ok' : 'bad';
+      feedback.textContent = text;
+    };
     inp.focus();
     inp.oninput = () => { f.className = ''; $('#addmsg').textContent = ''; };
     f.onsubmit = async (e) => {
       e.preventDefault();
-      const name = inp.value.trim();
-      if (!name) return;
+      const name = inp.value.trim().replace(/^@/, '');
+      if (!name) return msg('Введите ник друга', false);
+      if (submit.disabled) return;
+      submit.disabled = true;
       try {
         S.friends = await api('/api/friends/request', { username: name });
         inp.value = '';
-        msg(`Запрос дружбы для ${name} отправлен.`, true);
+        msg(S.friends.friends.some(u => u.username.toLowerCase() === name.toLowerCase()) ? `${name} теперь в друзьях` : `Заявка отправлена @${name}`, true);
         renderFriends();
       } catch (err) { msg((err as Error).message, false); }
+      finally { submit.disabled = false; }
     };
     return;
   }
 
   // open — строка друга: со статусом, по щелчку — беседа
   const row = (u: User, sub: string, btns: string, open = false) => `
-    <div class="frow" ${open ? `data-act="open" data-id="${u.id}"` : ''}>
-      ${avatar(u, 32, open)}
-      <div class="fr-n"><b>${esc(uname(u))}<i>${esc(u.username)}</i></b><span>${sub}</span></div>
+    <div class="frow" data-filter="${esc((uname(u) + ' ' + u.username).toLowerCase())}" ${open ? `data-act="open" data-id="${u.id}"` : ''}>
+      ${avatar(u, 40, open)}
+      <div class="fr-n"><b title="${esc(uname(u))}">${esc(uname(u))}<i>@${esc(u.username)}</i></b><span>${sub}</span></div>
       <div class="fr-btns">${btns}</div>
     </div>`;
   const friendSub = (u: User) => playing(u) ? gameLine(u) : u.custom && u.online ? emojify(u.custom) : ST_NAME[stOf(u)];
@@ -1761,22 +1916,26 @@ function renderHome() {
     `<button class="rbtn ${cls}" data-act="${a}" data-id="${id}" title="${title}">${ic(icon)}</button>`;
   let rows: string[];
   let title: string;
-  let empty: string;
   if (S.tab === 'pending') {
     rows = [
       ...incoming.map((u) => row(u, 'Входящий запрос дружбы', rb('accept', u.id, 'check', 'Принять', 'green') + rb('remove', u.id, 'close', 'Отклонить', 'red'))),
       ...outgoing.map((u) => row(u, 'Исходящий запрос дружбы', rb('remove', u.id, 'close', 'Отменить', 'red'))),
     ];
-    title = 'Ожидание';
-    empty = 'Запросов дружбы нет.';
+    title = 'Заявки в друзья';
   } else {
-    const list = S.tab === 'online' ? friends.filter((u) => u.online) : friends;
+    const list = friends.filter(u => S.tab === 'all' || u.online)
+      .sort((a, b) => Number(!!b.online) - Number(!!a.online) || uname(a).localeCompare(uname(b), 'ru'));
     rows = list.map((u) => row(u, friendSub(u),
       rb('open', u.id, 'chat', 'Написать') + rb('call', u.id, 'phone', 'Позвонить'), true));
     title = S.tab === 'online' ? 'В сети' : 'Все друзья';
-    empty = S.tab === 'online' ? 'Сейчас никого нет в сети.' : 'Друзей пока нет — добавьте кого-нибудь по нику.';
   }
-  let emptyBlock = `<div class="home-empty">${ic('friends', 96)}<p>${empty}</p></div>`;
+  const noFriends = !friends.length && S.tab !== 'pending';
+  let emptyBlock = `<div class="home-empty">
+      <div class="empty-sky" aria-hidden="true">${ic(S.tab === 'pending' ? 'inbox' : 'friends', 46)}</div>
+      <h3>${noFriends ? 'С кем сыграем?' : S.tab === 'pending' ? 'Заявок пока нет' : 'Сейчас никого нет в сети'}</h3>
+      <p>${noFriends ? 'Добавьте друга по нику, чтобы написать ему или созвониться.' : S.tab === 'pending' ? 'Входящие и отправленные заявки появятся здесь.' : 'Вы можете написать друзьям, даже если они не в сети.'}</p>
+      ${noFriends || S.tab === 'pending' ? `<button class="btn" data-act="tab" data-tab="add">${ic('addFriend', 18)}Добавить друга</button>` : '<button class="btn sec" data-act="tab" data-tab="all">Все друзья</button>'}
+    </div>`;
   if (mascotOn()) {
     if (S.tab === 'online') {
       emptyBlock = `<div class="mascot-empty"><img src="${novaSleep}" class="nova-mascot-img" alt="Нова" draggable="false"><h3>Никого нет в сети</h3><p class="set-hint">Все друзья сейчас отдыхают или не в сети.</p></div>`;
@@ -1786,30 +1945,61 @@ function renderHome() {
       emptyBlock = `<div class="mascot-empty"><img src="${novaWave}" class="nova-mascot-img" alt="Нова" draggable="false"><h3>Список друзей пуст</h3><p class="set-hint">Найдите друзей по нику и добавьте в контакты!</p></div>`;
     }
   }
-  chat.innerHTML = `
-    <div class="fpage">
-      ${rows.length ? `<h5 class="home-h">${title} — ${rows.length}</h5>${rows.join('')}`
-        : emptyBlock}
-    </div>`;
+  if (!rows.length) {
+    chat.innerHTML = `<div class="fpage">${emptyBlock}</div>`;
+    return;
+  }
+  // Preserve the active search field, cursor and scroll position when presence changes.
+  if (!chat.querySelector(`.fpage[data-tab="${S.tab}"]`)) {
+    chat.innerHTML = `
+      <div class="fpage" data-tab="${S.tab}">
+        <label class="friends-search">${ic('search', 18)}
+          <input type="search" id="friend-search" aria-label="Найти по имени или нику" placeholder="Поиск по имени или нику" autocomplete="off" spellcheck="false" autocapitalize="none">
+        </label>
+        <h5 class="home-h" aria-live="polite"></h5>
+        <div id="friend-rows"></div>
+        <div class="friend-empty" hidden><p>Совпадений нет</p><button type="button" class="btn sec">Сбросить поиск</button></div>
+      </div>`;
+  }
+  const input = $<HTMLInputElement>('#friend-search', chat);
+  const results = $('#friend-rows', chat);
+  results.innerHTML = rows.join('');
+  const filter = () => {
+    const query = input.value.trim().replace(/^@/, '').toLowerCase();
+    let visible = 0;
+    for (const el of results.querySelectorAll<HTMLElement>('.frow')) {
+      el.hidden = !el.dataset.filter!.includes(query);
+      if (!el.hidden) visible++;
+    }
+    $('.home-h', chat).textContent = title + ' — ' + visible;
+    $('.friend-empty', chat).hidden = visible > 0;
+  };
+  input.oninput = filter;
+  input.onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) results.querySelector<HTMLElement>('.frow[data-act="open"]:not([hidden])')?.click();
+    if (e.key === 'Escape') { input.value = ''; filter(); }
+  };
+  $('.friend-empty button', chat).onclick = () => { input.value = ''; filter(); input.focus(); };
+  filter();
 }
 
 // ---------- личные сообщения, группы и каналы серверов ----------
 function openChat(u: User) {
+  if (srv?.isInServer()) srv.selectHome();
   stopTyping();
   S.peer = u;
   S.gid = 0;
   S.channelId = '';
-  if (srv?.isInServer()) srv.selectHome();
   renderSidebar();
   return openConv();
 }
 
 function openGroup(id: number) {
+  if (srv?.isInServer()) srv.selectHome();
   stopTyping();
   S.peer = null;
   S.gid = id;
   S.channelId = '';
-  if (srv?.isInServer()) srv.selectHome();
   renderSidebar();
   return openConv();
 }
@@ -1820,36 +2010,19 @@ async function openChannel(_server: Server, channel: ServerChannel) {
   S.gid = 0;
   S.channelId = channel.id;
   renderSidebar();
-  resetApps();
-  closeVerity();
-  clearStaged();
-  mpane(true);
-  srv?.markChannelRead(channel.id);
-  renderRail();
-  msgStick = true;
-  renderChat();
-  const key = 'c' + channel.id;
-  if (!S.msgs.has(key)) {
-    try {
-      const raw = await api(`/api/channels/${encodeURIComponent(channel.id)}/messages`);
-      const list = (Array.isArray(raw) ? raw : raw?.messages || []).map((m: any) => normalizeChannelMsg(m, channel.id));
-      const merged = new Map<number, Msg>([...list, ...(S.msgs.get(key) || [])].map((m: Msg) => [m.id, m]));
-      S.msgs.set(key, [...merged.values()].sort((a, b) => a.id - b.id));
-      if (convKey() === key) renderMessages();
-    } catch (err) {
-      toast((err as Error).message);
-    }
-  }
+  return openConv();
 }
 
-const cacheKey = (key: string) => `msgs:${S.me?.id || 0}:${key}`;
+const cacheKey = (key: string) => `msgs:${S.server}:${S.me?.id || 0}:${key}`;
 function cacheMsgs(key: string, list: Msg[]) {
   if (!S.me) return;
-  idb('readwrite', (s) => s.put(list.slice(-2000), cacheKey(key))).catch(() => {});
+  const target = cacheKey(key);
+  idb('readwrite', (s) => s.put(list.slice(-2000), target)).catch(() => {});
 }
 function loadCachedMsgs(key: string) {
   if (!S.me) return Promise.resolve<Msg[] | undefined>(undefined);
-  return idb<Msg[]>('readonly', (s) => s.get(cacheKey(key))).catch(() => undefined);
+  const target = cacheKey(key);
+  return idb<Msg[]>('readonly', (s) => s.get(target)).catch(() => undefined);
 }
 
 const canPinMsg = (g?: Group) => !g || (!isGroupMuted(g) && (g.perms?.pin_messages !== false || isGroupAdmin(g)));
@@ -1955,60 +2128,135 @@ async function loadPins(c: Conv) {
   } catch {}
 }
 
-function mergeServerLatest(existing: Msg[], latest: Msg[], pageSize: number): { list: Msg[]; hasMore: boolean } {
-  if (latest.length < pageSize) return { list: latest, hasMore: false };
-  const minLatestId = latest[0].id;
-  const older = existing.filter((m) => m.id < minLatestId);
-  return { list: [...older, ...latest], hasMore: true };
+const syncing = new Map<string, { done: Promise<void> }>();
+// IDs are unique across conversations on a server. Buffer only the changes
+// received while a page is in flight, including deletions of uncached rows.
+type HistoryChanges = Map<number, Partial<Msg> | null>;
+const historyChanges = new Set<HistoryChanges>();
+function rememberChange(id: string | number, patch: Partial<Msg> | null) {
+  for (const changes of historyChanges) {
+    const last = changes.get(Number(id));
+    if (last !== null) changes.set(Number(id), patch && { ...last, ...patch });
+  }
 }
 
-async function syncConv(c: Conv) {
-  if ('channel' in c.to) return;
+async function historyPage(c: Conv, limit: number, before?: number) {
+  const changes: HistoryChanges = new Map();
+  historyChanges.add(changes);
   try {
-    const ep = c.to.group ? `/api/group/messages?group=${c.to.group}&limit=50` : `/api/dm/messages?peer=${c.to.peer}&limit=50`;
-    const latest: Msg[] = await api(ep);
-    const prev = S.msgs.get(c.key) || [];
-    const { list, hasMore } = prev.length ? mergeServerLatest(prev, latest, 50) : { list: latest, hasMore: latest.length >= 50 };
-    S.msgs.set(c.key, list);
-    S.hasMore.set(c.key, prev.length && latest.length === 50 ? (S.hasMore.get(c.key) ?? hasMore) : hasMore);
-    cacheMsgs(c.key, list);
-    if (convKey() === c.key) {
-      renderMessages({ scroll: prev.length ? 'auto' : 'bottom' });
+    const rows = historyRows(c, await api(historyEndpoint(c, limit, before)));
+    const count = rows.length;
+    const page = rows.filter(row => changes.get(row.id) !== null);
+    for (const row of page) {
+      Object.assign(row, changes.get(row.id));
+      if (!row.reply?.id) continue;
+      const original = changes.get(row.reply.id);
+      if (original === null) row.reply = { id: row.reply.id, text: 'Сообщение удалено', deleted: true };
+      else if (original?.text) row.reply.text = original.text;
     }
-  } catch {}
-  loadPins(c);
+    return { page, count };
+  } finally {
+    historyChanges.delete(changes);
+  }
+}
+const syncErrors = new Map<string, string>();
+
+function historyEndpoint(c: Conv, limit: number, before?: number) {
+  const url = c.to.channel
+    ? '/api/channels/' + encodeURIComponent(c.to.channel) + '/messages?'
+    : c.to.group ? '/api/group/messages?group=' + c.to.group + '&' : '/api/dm/messages?peer=' + c.to.peer + '&';
+  return url + 'limit=' + limit + (before ? '&before=' + before : '');
+}
+
+function historyRows(c: Conv, raw: any): Msg[] {
+  const rows = Array.isArray(raw) ? raw : raw?.messages;
+  if (!Array.isArray(rows)) throw new NetError('Не удалось получить историю');
+  return c.to.channel ? rows.map(m => normalizeChannelMsg(m, String(c.to.channel))) : rows;
+}
+
+function syncConv(c: Conv, force = false) {
+  const pending = syncing.get(c.key);
+  if (!force && pending) return pending.done;
+  const ticket = { done: Promise.resolve() };
+  syncing.set(c.key, ticket);
+  ticket.done = syncLatest(c, ticket);
+  return ticket.done;
+}
+
+async function syncLatest(c: Conv, ticket: { done: Promise<void> }) {
+  syncErrors.delete(c.key);
+  const before = new Set(S.msgs.get(c.key)?.map(m => m.id));
+  const limit = 50;
+  void loadPins(c);
+  try {
+    const { page: latest, count } = await historyPage(c, limit);
+    if (syncing.get(c.key) !== ticket) return;
+    const prev = S.msgs.get(c.key) || [];
+    const { list, full, overlap } = mergePage(prev, latest, before, limit, count);
+    S.msgs.set(c.key, list);
+    S.hasMore.set(c.key, full && (!overlap || (S.hasMore.get(c.key) ?? true)));
+    cacheMsgs(c.key, list);
+    for (const m of latest) if (m.sender === S.me?.id) outbox.acknowledge(m.clientId);
+    if (list.length) setPreview(c.key, list[list.length - 1]);
+  } catch (err) {
+    if (syncing.get(c.key) !== ticket) return;
+    syncErrors.set(c.key, (err as Error).message);
+  } finally {
+    if (syncing.get(c.key) === ticket) {
+      syncing.delete(c.key);
+      if (convKey() === c.key) renderMessages({ scroll: before.size ? 'auto' : 'bottom' });
+    }
+  }
+}
+
+// Reopening a long cached chat starts with the latest rows. Scrolling up
+// reveals cached pages before a new request is needed, including while offline.
+const firstPageSize = 100;
+let visibleHistory = firstPageSize;
+function hasOlder(key: string) {
+  return (S.msgs.get(key)?.length ?? 0) > visibleHistory || S.hasMore.get(key) === true;
 }
 
 async function loadOlderMsgs(c: Conv, limit = 60): Promise<number> {
-  if (S.loadingMore.has(c.key) || S.hasMore.get(c.key) === false) return 0;
+  if (S.loadingMore.has(c.key) || convKey() !== c.key) return 0;
   const cur = S.msgs.get(c.key) || [];
+  if (cur.length > visibleHistory) {
+    const count = Math.min(limit, cur.length - visibleHistory);
+    visibleHistory += count;
+    renderMessages({ scroll: 'prepend' });
+    return count;
+  }
+  if (S.hasMore.get(c.key) === false) return 0;
   const oldest = cur[0]?.id;
   if (!oldest) { S.hasMore.set(c.key, false); return 0; }
+  const session = S.session;
   S.loadingMore.add(c.key);
   if (convKey() === c.key) document.getElementById('loadmore')?.classList.add('busy');
   try {
-    const ep = c.to.channel
-      ? `/api/channels/${encodeURIComponent(String(c.to.channel))}/messages?before=${oldest}&limit=${limit}`
-      : c.to.group
-        ? `/api/group/messages?group=${c.to.group}&before=${oldest}&limit=${limit}`
-        : `/api/dm/messages?peer=${c.to.peer}&before=${oldest}&limit=${limit}`;
-    const raw: any = await api(ep);
-    const batch: Msg[] = c.to.channel
-      ? (Array.isArray(raw) ? raw : raw?.messages || []).map((m: any) => normalizeChannelMsg(m, String(c.to.channel)))
-      : raw;
-    const seen = new Set(cur.map((m) => m.id));
-    const fresh = batch.filter((m) => !seen.has(m.id));
-    const merged = [...fresh, ...cur];
+    if (c.to.channel) limit = Math.min(limit, 100);
+    const { page: batch, count } = await historyPage(c, limit, oldest);
+    if (S.session !== session) return 0;
+    const current = S.msgs.get(c.key) || [];
+    const seen = new Set(current.map(m => m.id));
+    if (!seen.has(oldest)) return 0;
+    const fresh = batch.filter(m => !seen.has(m.id));
+    const merged = [...fresh, ...current];
     S.msgs.set(c.key, merged);
-    S.hasMore.set(c.key, batch.length >= limit);
+    S.hasMore.set(c.key, count >= limit);
     cacheMsgs(c.key, merged);
-    if (convKey() === c.key) renderMessages({ scroll: 'prepend' });
+    if (convKey() === c.key) {
+      visibleHistory = Math.max(visibleHistory, merged.length);
+      renderMessages({ scroll: 'prepend' });
+    }
     return batch.length;
-  } catch {
+  } catch (err) {
+    if (convKey() === c.key) toast((err as Error).message);
     return 0;
   } finally {
-    S.loadingMore.delete(c.key);
-    document.getElementById('loadmore')?.classList.remove('busy');
+    if (S.session === session) {
+      S.loadingMore.delete(c.key);
+      if (convKey() === c.key) document.getElementById('loadmore')?.classList.remove('busy');
+    }
   }
 }
 
@@ -2026,9 +2274,10 @@ async function jumpToMsg(targetId: number) {
   if (!c || !targetId) return;
   let el = findMsgEl(targetId);
   let tries = 0;
-  while (!el && S.hasMore.get(c.key) !== false && tries < 25) {
+  while (!el && hasOlder(c.key) && tries < 25) {
     tries++;
     const n = await loadOlderMsgs(c, 200);
+    if (convKey() !== c.key) return;
     if (!n) break;
     el = findMsgEl(targetId);
   }
@@ -2045,82 +2294,124 @@ async function openConv() {
   const c = conv();
   if (!c) return goHome();
   closeVerity();
-  clearStaged();
   mpane(true);
-  wsSend({ type: 'party_peek', conv: c.key });
-  S.unread.delete(c.key);
+  if (!c.to.channel) wsSend({ type: 'party_peek', conv: c.key });
+  unreadMarker = unreadCount(c.key) ? { key: c.key, after: S.readThrough.get(c.key) ?? 0, through: S.activity.get(c.key) ?? 0 } : null;
   renderFriends();
-  msgStick=true;
+  msgStick = true;
+  visibleHistory = firstPageSize;
   renderChat();
   loadReads(c);
   // общие друзья и группы для профиля справа
   if (S.peer) { const id = S.peer.id; loadProfile(id).then(() => S.peer?.id === id && renderProfile()); }
+  const session = S.session;
   if (!S.msgs.has(c.key)) {
     const cached = await loadCachedMsgs(c.key);
+    if (S.session !== session) return;
     if (cached?.length && !S.msgs.has(c.key)) {
       S.msgs.set(c.key, cached);
       if (convKey() === c.key) renderMessages({ scroll: 'bottom' });
     }
   }
-  syncConv(c);
+  await syncConv(c);
 }
+
+let openMenu: { trigger: HTMLElement; menu: HTMLElement } | null = null;
+function closeMenu(focus = false) {
+  if (!openMenu) return;
+  const { trigger, menu } = openMenu;
+  openMenu = null;
+  trigger.setAttribute('aria-expanded', 'false');
+  menu.classList.remove('expanded');
+  if (focus && trigger.isConnected) trigger.focus({ preventScroll: true });
+}
+
+function toggleMenu(trigger: HTMLElement, menu: HTMLElement) {
+  const same = trigger === openMenu?.trigger;
+  closeMenu();
+  if (same) return;
+  openMenu = { trigger, menu };
+  trigger.setAttribute('aria-expanded', 'true');
+  menu.classList.add('expanded');
+  if (trigger.matches(':focus-visible')) menu.querySelector<HTMLButtonElement>('button')?.focus();
+}
+
+document.addEventListener('pointerdown', e => {
+  const el = e.target as Node;
+  if (openMenu && !openMenu.menu.contains(el) && !openMenu.trigger.contains(el)) closeMenu();
+}, true);
+document.addEventListener('keydown', e => {
+  if (!openMenu) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeMenu(true);
+  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const buttons = [...openMenu.menu.querySelectorAll('button')].filter(btn => !!btn.offsetWidth && !btn.disabled);
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    buttons[(i + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+  }
+}, true);
+document.addEventListener('focusin', e => {
+  if (openMenu && !openMenu.menu.contains(e.target as Node) && !openMenu.trigger.contains(e.target as Node)) closeMenu();
+});
+window.addEventListener('resize', () => closeMenu());
 
 function renderTop() {
-  const ck = convKey();
-  const muted = ck ? !!chatUx?.getConvSetting(ck).muted : false;
-  const commonBtns = (withThreads: boolean) => `
-    ${withThreads ? `<button class="tb-btn" data-act="threads" title="Ветки">${ic('thread', 20)}</button>` : ''}
-    <button class="tb-btn" data-act="pins" title="Закреплённые сообщения">${ic('pin', 20)}</button>
-    <button class="tb-btn ${muted ? 'on' : ''}" data-act="mute" title="${muted ? 'Уведомления отключены' : 'Настройки уведомлений'}">${ic(muted ? 'bellOff' : 'bell', 20)}</button>
-    <button class="tb-btn" data-act="inbox" title="Входящие и закладки">${ic('inbox', 20)}</button>
-    <span class="tb-search-host" id="tb-search-host"></span>`;
-  const mountSearch = () => {
-    const host = document.getElementById('tb-search-host');
-    const bodyEl = document.querySelector<HTMLElement>('.main > .body');
-    if (host && search) search.mount(host, bodyEl);
-  };
-
-  if (S.channelId && srv?.isInServer()) {
-    $('#topbar').innerHTML = `
-      ${BACK}<div class="tb-ch-host" id="tb-ch-host" style="flex:1;min-width:0;display:flex;align-items:center;"></div>
-      <div class="tb-actions">
-        ${commonBtns(true)}
-        <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть список участников' : 'Показать список участников'}">${ic('friends', 22)}</button>
-      </div>`;
-    const chHost = document.getElementById('tb-ch-host');
-    if (chHost) srv.renderChannelHeader(chHost);
-    mountSearch();
-    return;
-  }
+  const key = convKey();
+  if (!key) return;
+  const bar = $('#topbar');
   const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
-  if (g) {
-    const inCall = C.state !== 'idle' && C.gid === g.id;
-    $('#topbar').innerHTML = `
-      ${BACK}<div class="tb-title">${gavatar(g, 24)}<b class="tb-edit" data-act="${isGroupAdmin(g) ? 'gsettings' : 'grename'}" data-id="${g.id}" title="${isGroupAdmin(g) ? 'Настройки группы' : 'Название группы'}">${esc(gname(g))}</b></div>
-      <div class="tb-actions">
-        <button class="tb-btn ${g.call.length && !inCall ? 'live' : ''}" data-act="gcall" data-id="${g.id}" title="${g.call.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
-        <button class="tb-btn ${P.conv === 'g' + g.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
-        ${g.perms?.add_members !== false || isGroupAdmin(g) ? `<button class="tb-btn" data-act="gadd" data-id="${g.id}" title="Добавить друзей в группу">${ic('addFriend', 22)}</button>` : ''}
-        ${isGroupAdmin(g) ? `<button class="tb-btn" data-act="gsettings" data-id="${g.id}" title="Настройки группы">${ic('gear', 22)}</button>` : ''}
-        ${commonBtns(true)}
-        <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть список участников' : 'Показать список участников'}">${ic('friends', 22)}</button>
-      </div>`;
-    mountSearch();
-    return;
-  }
-  if (!p) return;
-  $('#topbar').innerHTML = `
-    ${BACK}<div class="tb-title tb-user" data-act="user" data-id="${p.id}">${avatar(p, 24, true)}<b>${esc(uname(p))}</b></div>
+  const ch = S.channelId ? srv?.getActiveChannel() : null;
+  if (!p && !g && !ch) return;
+  const muted = !!chatUx?.getConvSetting(key).muted;
+  const action = (name: string, icon: keyof typeof ICON, title: string, id?: number, style = '') =>
+    `<button class="tb-btn ${style}" data-act="${name}" ${id ? 'data-id="' + id + '"' : ''} title="${esc(title)}" aria-label="${esc(title)}">
+      ${ic(icon, 20)}<span>${esc(title)}</span></button>`;
+  const inCall = C.state !== 'idle' && key === callKey();
+  const live = !!(g?.call.length || (p && directCalls.get(p.id)?.length));
+  const members = !!(ch || g);
+  const title = ch ? '<div class="tb-ch-host" id="tb-ch-host"></div>'
+    : g ? `<div class="tb-title">${gavatar(g, 34)}<button class="tb-identity" data-act="${isGroupAdmin(g) ? 'gsettings' : 'grename'}" data-id="${g.id}" title="${esc(gname(g))}">
+        <b>${esc(gname(g))}</b><small>${g.members.length} ${plural(g.members.length, 'участник', 'участника', 'участников')}</small></button></div>`
+    : `<button class="tb-title tb-user" data-act="user" data-id="${p!.id}" title="${esc(uname(p!))}">
+        ${avatar(p!, 34, true)}<span class="tb-identity"><b>${esc(uname(p!))}</b><small>${playing(p!) ? gameLine(p!) : ST_NAME[stOf(p!)]}</small></span></button>`;
+  const profile = members ? 'участников' : 'профиль';
+  const html = `
+    ${BACK}${title}
     <div class="tb-actions">
-      <button class="tb-btn ${directCalls.get(p.id)?.length ? 'live' : ''}" data-act="call" data-id="${p.id}" title="${directCalls.get(p.id)?.length ? 'Присоединиться к звонку' : 'Начать голосовой звонок'}">${ic('phone', 22)}</button>
-      <button class="tb-btn ${P.conv === 'u' + p.id ? 'on' : ''}" data-act="party" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music', 22)}</button>
-      <button class="tb-btn" data-act="gnew" data-id="${p.id}" title="Создать группу с ${esc(uname(p))}">${ic('addFriend', 22)}</button>
-      ${commonBtns(false)}
-      <button class="tb-btn ${S.showProfile ? 'on' : ''}" data-act="profile" title="${S.showProfile ? 'Скрыть профиль' : 'Показать профиль'}">${ic('account', 22)}</button>
+      ${ch || inCall ? '' : action(g ? 'gcall' : 'call', 'phone', live ? 'Присоединиться к звонку' : 'Голосовой звонок', g?.id ?? p?.id, live ? 'live' : '')}
+      <div id="chat-menu" class="tb-secondary" aria-label="Действия с беседой">
+        ${!ch ? action('party', 'music', 'Смотреть и слушать вместе', undefined, P.conv === key ? 'on' : '') : ''}
+        ${g && (g.perms?.add_members !== false || isGroupAdmin(g)) ? action('gadd', 'addFriend', 'Добавить друзей', g.id) : ''}
+        ${g && isGroupAdmin(g) ? action('gsettings', 'gear', 'Настройки группы', g.id) : ''}
+        ${p ? action('gnew', 'addFriend', 'Создать группу', p.id) : ''}
+        ${members ? action('threads', 'thread', 'Ветки') : ''}
+        ${action('pins', 'pin', 'Закреплённые сообщения')}
+        ${action('mute', muted ? 'bellOff' : 'bell', muted ? 'Уведомления отключены' : 'Уведомления', undefined, muted ? 'on' : '')}
+        ${action('inbox', 'inbox', 'Входящие и закладки')}
+      </div>
+      ${action('profile', members ? 'friends' : 'account', (S.showProfile ? 'Скрыть ' : 'Показать ') + profile, undefined, S.showProfile ? 'on' : '')}
+      <span class="tb-search-host" id="tb-search-host"></span>
+      ${action('chat-search', 'search', 'Поиск сообщений')}
+      <button class="tb-btn" data-act="chat-menu" aria-controls="chat-menu" aria-expanded="false" title="Ещё" aria-label="Ещё">${ic('more', 22)}</button>
     </div>`;
-  mountSearch();
+  // Presence and read updates must not tear down a focused search or an open menu.
+  if (lastHeader !== html || bar.dataset.chat !== key || !bar.querySelector('#tb-search-host')) {
+    if (openMenu && bar.contains(openMenu.menu)) closeMenu();
+    const oldInput = bar.querySelector<HTMLInputElement>('.srch-input');
+    const refocus = bar.dataset.chat === key && oldInput === document.activeElement;
+    bar.innerHTML = html;
+    lastHeader = html;
+    bar.dataset.chat = key;
+    search?.mount($('#tb-search-host'), $('.main > .body'));
+    if (refocus) oldInput?.focus({ preventScroll: true });
+  }
+  if (ch) srv?.renderChannelHeader($('#tb-ch-host'));
 }
+let lastHeader = '';
 
 const MAX_FILE = 500 * 1024 * 1024; // как на сервере
 type Conv = NonNullable<ReturnType<typeof conv>>;
@@ -2137,18 +2428,19 @@ interface StagedFile {
   isImg: boolean;
   isVid: boolean;
 }
-let stagedFiles: StagedFile[] = [];
+const stagedByChat = new Map<string, StagedFile[]>();
 let stagedSeq = 0;
 
-function clearStaged() {
-  for (const s of stagedFiles) {
-    try { URL.revokeObjectURL(s.url); } catch {}
-  }
-  stagedFiles = [];
-  renderAttShelf();
+function clearAllStaged() {
+  for (const files of stagedByChat.values()) for (const item of files) URL.revokeObjectURL(item.url);
+  stagedByChat.clear();
 }
 
 function stageFiles(files: FileList | File[]) {
+  const key = convKey();
+  if (!key || !document.getElementById('attach')) return toast('Вложения в этом чате недоступны');
+  const stagedFiles = stagedByChat.get(key) ?? [];
+  stagedByChat.set(key, stagedFiles);
   for (const f of [...files]) {
     if (!f.size) { toast(`«${f.name}» — пустой файл (папки отправить нельзя)`); continue; }
     if (f.size > MAX_FILE) { toast(`«${f.name}» больше ${MAX_FILE / 1048576} МБ`); continue; }
@@ -2165,7 +2457,16 @@ function stageFiles(files: FileList | File[]) {
   renderAttShelf();
 }
 
+function updateSendButton() {
+  const btn = document.querySelector<HTMLButtonElement>('#send-btn');
+  const input = document.querySelector<HTMLTextAreaElement>('#send textarea');
+  const hasFiles = !!stagedByChat.get(convKey())?.length;
+  if (btn && input) btn.disabled = hasFiles ? !document.getElementById('attach') : !input.value.trim();
+}
+
 function renderAttShelf() {
+  const stagedFiles = stagedByChat.get(convKey()) ?? [];
+  updateSendButton();
   const shelf = document.getElementById('attShelf');
   if (!shelf) return;
   if (!stagedFiles.length) {
@@ -2174,6 +2475,15 @@ function renderAttShelf() {
     return;
   }
   shelf.hidden = false;
+  if (!document.getElementById('attach')) {
+    shelf.innerHTML = `<div class="staged-blocked" role="status"><span>Вложения отключены · ${stagedFiles.length} шт.</span><button type="button" class="btn sec sm">Убрать файлы</button></div>`;
+    shelf.querySelector('button')!.onclick = () => {
+      for (const item of stagedFiles) URL.revokeObjectURL(item.url);
+      stagedByChat.delete(convKey());
+      renderAttShelf();
+    };
+    return;
+  }
   shelf.innerHTML = stagedFiles.map((s) => {
     let previewHtml = '';
     if (s.isImg) {
@@ -2186,7 +2496,7 @@ function renderAttShelf() {
     return `
       <div class="att-card" data-sid="${s.id}">
         <div class="att-card-media">${previewHtml}</div>
-        <button type="button" class="att-card-del" data-del-staged="${s.id}" title="Удалить">${ic('close', 14)}</button>
+        <button type="button" class="att-card-del" data-del-staged="${s.id}" title="Убрать файл" aria-label="Убрать ${esc(s.file.name)}">${ic('close', 14)}</button>
         <span class="att-card-name" title="${esc(s.file.name)}">${esc(s.file.name)}</span>
         <span class="att-card-size">${fsize(s.file.size)}</span>
       </div>`;
@@ -2206,7 +2516,8 @@ function renderAttShelf() {
   });
 }
 
-const composerHint = (c: Conv) => `Написать ${c.to.channel ? c.name : c.to.group ? `в «${c.name}»` : c.name} · /app — приложение`;
+const composerHint = (c: Conv) => c.to.channel ? 'Сообщение в ' + c.name : 'Сообщение';
+const enterSends = () => (store.get('enterSends') ?? (ANDROID || matchMedia('(pointer: coarse)').matches ? '0' : '1')) === '1';
 
 const typingUsers = new Map<string, Map<number, number>>();
 let typingConv: Conv | null = null, typingSent = 0, typingTimer = 0;
@@ -2249,6 +2560,12 @@ setInterval(() => {
     if (!users.size) typingUsers.delete(key);
   }
   renderTyping();
+  const remaining = document.getElementById('mute-remaining');
+  if (remaining && S.gid) {
+    const g = group(S.gid);
+    if (g && isGroupMuted(g)) remaining.textContent = groupMuteRemaining(g);
+    else if (g) renderChat();
+  }
 }, 1000);
 window.addEventListener('blur', stopTyping);
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopTyping(); });
@@ -2267,87 +2584,8 @@ function renderCallPreview() {
       <span class="t-bg" style="${bannerStyle(u)}"></span>${avatar(u, 64)}<span class="call-preview-name">${esc(uname(u))}</span></button>`).join('')}</div>`;
 }
 
-function renderChat() {
-  stopTyping();
-  stopComposerTools();
-  detachJump?.(); detachJump = null;
-  detachAc?.(); detachAc = null;
-  detachRx?.(); detachRx = null;
-  syncCallBox();
-  const c = conv();
-  if (!c) return renderHome();
-  renderTop();
-  const g = S.gid ? group(S.gid) : undefined;
-  const muted = g && isGroupMuted(g);
-  const cantSend = g && (!g.perms?.send_messages && !isGroupAdmin(g));
-  const cantMedia = g && (!g.perms?.send_media && !isGroupAdmin(g));
-
-  if (muted || cantSend) {
-    $('#chat').innerHTML = `
-      <div id="pinbar" class="pin-bar" hidden></div>
-      <div id="msgs"></div>
-      <div class="composer-wrap">
-        <div class="composer composer-blocked">
-          <span class="cb-ic">${ic(muted ? 'mute' : 'shield', 22)}</span>
-          <div class="cb-txt">
-            <b>${muted ? 'Вы временно замучены в этой группе' : 'Отправка сообщений отключена'}</b>
-            <span>${muted ? `Осталось: ${groupMuteRemaining(g)}. Отправка сообщений и файлов заблокирована.` : 'Администратор группы отключил отправку сообщений для обычных участников.'}</span>
-          </div>
-        </div>
-      </div>`;
-    const box = $('#msgs');
-    box.onscroll = () => {
-      msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-      if (box.scrollTop < 100 && S.hasMore.get(c.key) !== false) loadOlderMsgs(c);
-    };
-    box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
-    renderPinBar();
-    renderMessages({ scroll: 'bottom' });
-    renderProfile();
-    return;
-  }
-
-  $('#chat').innerHTML = `
-    <div id="pinbar" class="pin-bar" hidden></div>
-    <div id="call-preview" class="call-preview" hidden></div>
-    <div id="msgs"></div>
-    <form id="send"><div class="ac" hidden></div>
-      <div id="reply-bar" class="reply-bar" hidden></div>
-      <div id="voice-status" class="voice-status" hidden></div>
-      <div id="typing" class="typing-status" role="status" aria-live="polite"></div>
-      <div id="attShelf" class="att-shelf" hidden></div>
-      <div class="composer">
-        ${cantMedia ? '' : `<button type="button" class="att-btn" id="attach" title="Отправить файл">${ic('attach', 24)}</button>`}
-        <input type="file" id="attfile" multiple hidden>
-        <textarea rows="1" maxlength="4000" placeholder="${esc(composerHint(c))}"></textarea>
-        <button type="button" class="ibtn" id="poll-btn" title="Создать опрос" aria-label="Создать опрос">${ic('poll', 20)}</button>
-        <button type="button" class="ibtn" id="voice-btn" title="Записать голосовое" aria-label="Записать голосовое">${ic('mic',22)}</button>
-        <button type="button" class="gif-btn" id="sticker-btn" title="Мои стикеры" aria-label="Мои стикеры">▧</button>
-        <button type="button" class="gif-btn" id="gifbtn" title="Гифки"><span>GIF</span></button>
-        <button type="button" class="emo-btn" id="emobtn" title="Выбрать эмодзи"><span class="emo">${EMO_BTN[0]}</span></button>
-      </div></form>`;
-  const ta = $<HTMLTextAreaElement>('#send textarea');
-  const pick = $<HTMLInputElement>('#attfile');
-  const attachBtn = document.getElementById('attach');
-  if (attachBtn) attachBtn.onclick = () => pick.click();
-  const pollBtn = document.getElementById('poll-btn');
-  if (pollBtn) {
-    pollBtn.onclick = () => {
-      const target = S.channelId ? { channel: S.channelId } : S.gid ? { group: String(S.gid) } : S.peer ? { peer: String(S.peer.id) } : {};
-      tp?.openPollComposer(target);
-    };
-  }
-  bindEmoji(ta, $('#emobtn'), $('#send .ac'));
-  $('#gifbtn').onclick = () => openGifPicker($('#gifbtn'), c);
-  pick.onchange = () => { if (pick.files?.length) stageFiles(pick.files); pick.value = ''; ta.focus(); };
-  // вставка из буфера обмена: скриншоты и скопированные в проводнике файлы
-  ta.onpaste = (e) => {
-    const files = e.clipboardData?.files;
-    if (files?.length) { e.preventDefault(); stageFiles(files); }
-  };
-  const box = $('#msgs');
+function bindMessageHistory(box: HTMLElement, c: Conv) {
   bindMessageTools(box);
-  bindComposerTools(c);
   bindMarkdownInteractions(box, {
     onMentionClick: (username) => {
       const lower = username.toLowerCase();
@@ -2376,22 +2614,117 @@ function renderChat() {
     },
   });
   if (reactions) detachRx = reactions.bindReactions(box);
-  if (chatUx) {
-    detachJump = chatUx.attachJumpToPresent(box);
-    detachAc = chatUx.attachComposerAutocomplete(ta);
+  if (chatUx) detachJump = chatUx.attachJumpToPresent(box);
+  bindHistoryScroll(box, c);
+}
+
+function renderChat() {
+  closeMenu();
+  stopTyping();
+  stopComposerTools();
+  streamResize.disconnect();
+  detachJump?.(); detachJump = null;
+  detachAc?.(); detachAc = null;
+  detachRx?.(); detachRx = null;
+  syncCallBox();
+  const c = conv();
+  if (!c) return renderHome();
+  renderTop();
+  const g = S.gid ? group(S.gid) : undefined;
+  const muted = g && isGroupMuted(g);
+  const cantSend = S.channelId ? !canChannel('SEND_MESSAGES') : g && !canWriteGroup(g);
+  const cantMedia = g && g.perms?.send_media === false && !isGroupAdmin(g);
+  tp?.refreshPermissions();
+
+  if (muted || cantSend) {
+    $('#chat').innerHTML = `
+      <div id="pinbar" class="pin-bar" hidden></div>
+      <div id="msgs"></div>
+      <div class="composer-wrap">
+        <div class="composer composer-blocked">
+          <span class="cb-ic">${ic(muted ? 'mute' : 'shield', 22)}</span>
+          <div class="cb-txt">
+            <b>${muted ? 'Вы временно не можете писать в группе' : S.channelId ? 'Канал только для чтения' : 'Группа только для чтения'}</b>
+            <span>${muted ? `До снятия ограничения осталось <span id="mute-remaining">${groupMuteRemaining(g)}</span>` : 'Чтобы отправлять сообщения, обратитесь к администратору.'}</span>
+          </div>
+        </div>
+      </div>`;
+    const box = $('#msgs');
+    bindMessageHistory(box, c);
+    renderPinBar();
+    renderMessages({ scroll: 'bottom' });
+    renderProfile();
+    return;
   }
-  box.onscroll = () => {
-    msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    if (box.scrollTop < 100 && S.hasMore.get(c.key) !== false) loadOlderMsgs(c);
+
+  $('#chat').innerHTML = `
+    <div id="pinbar" class="pin-bar" hidden></div>
+    <div id="call-preview" class="call-preview" hidden></div>
+    <div id="msgs"></div>
+    <form id="send"><div class="ac" hidden></div>
+      <div id="reply-bar" class="reply-bar" hidden></div>
+      <div id="voice-status" class="voice-status" hidden></div>
+      <div id="typing" class="typing-status" role="status" aria-live="polite"></div>
+      <div id="attShelf" class="att-shelf" hidden></div>
+      <div class="composer">
+        <button type="button" class="ibtn" id="composer-more" data-act="composer-menu" aria-expanded="false" aria-controls="composer-menu" title="Прикрепить или создать" aria-label="Прикрепить или создать">${ic('add', 23)}</button>
+        <div class="composer-menu" id="composer-menu">
+          ${cantMedia ? '' : `<button type="button" id="attach">${ic('attach')}Фото или файл</button>`}
+          <button type="button" id="poll-btn">${ic('poll')}Создать опрос</button>
+          ${cantMedia ? '' : `<button type="button" data-compose="sticker-btn">${ic('sticker')}Мои стикеры</button>
+          <button type="button" data-compose="gifbtn">${ic('image')}Гифки</button>
+          <button type="button" data-compose="voice-btn">${ic('mic')}Голосовое сообщение</button>`}
+          <button type="button" data-act="apps">${ic('apps')}Приложения</button>
+        </div>
+        <input type="file" id="attfile" multiple hidden>
+        <textarea rows="1" maxlength="4000" aria-label="Сообщение" enterkeyhint="${enterSends() ? 'send' : 'enter'}" placeholder="${esc(composerHint(c))}"></textarea>
+        <button type="button" class="ibtn" id="sticker-btn" title="Мои стикеры" aria-label="Мои стикеры" ${cantMedia ? 'hidden' : ''}>${ic('sticker', 21)}</button>
+        <button type="button" class="gif-btn" id="gifbtn" title="Гифки" aria-label="Гифки" ${cantMedia ? 'hidden' : ''}><span>GIF</span></button>
+        <button type="button" class="ibtn" id="emobtn" title="Выбрать эмодзи" aria-label="Выбрать эмодзи">${ic('smile', 22)}</button>
+        <button type="button" class="ibtn" id="voice-btn" title="Записать голосовое" aria-label="Записать голосовое" ${cantMedia ? 'hidden' : ''}>${ic('mic', 21)}</button>
+        <button type="submit" id="send-btn" title="Отправить" aria-label="Отправить" disabled>${ic('send', 19)}</button>
+      </div></form>`;
+  const ta = $<HTMLTextAreaElement>('#send textarea');
+  const pick = $<HTMLInputElement>('#attfile');
+  const attachBtn = document.getElementById('attach');
+  if (attachBtn) attachBtn.onclick = () => pick.click();
+  $('#composer-menu').addEventListener('click', e => {
+    const button = (e.target as HTMLElement).closest('button');
+    if (!button) return;
+    closeMenu();
+    if (button.dataset.compose) document.getElementById(button.dataset.compose)?.click();
+  });
+  const pollBtn = document.getElementById('poll-btn');
+  if (pollBtn) {
+    pollBtn.onclick = () => {
+      const target = S.channelId ? { channel: S.channelId } : S.gid ? { group: String(S.gid) } : S.peer ? { peer: String(S.peer.id) } : {};
+      tp?.openPollComposer(target);
+    };
+  }
+  bindEmoji(ta, $('#emobtn'), $('#send .ac'));
+  $('#gifbtn').onclick = () => openGifPicker($('#gifbtn').offsetWidth ? $('#gifbtn') : $('#composer-more'), c);
+  pick.onchange = () => { if (pick.files?.length) stageFiles(pick.files); pick.value = ''; ta.focus(); };
+  // вставка из буфера обмена: скриншоты и скопированные в проводнике файлы
+  ta.onpaste = (e) => {
+    const files = e.clipboardData?.files;
+    if (files?.length) { e.preventDefault(); stageFiles(files); }
   };
-  // картинка без известного размера догрузилась — не даём ленте уехать вверх
-  box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
-  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
+  const box = $('#msgs');
+  bindMessageHistory(box, c);
+  bindComposerTools(c);
+  if (chatUx) detachAc = chatUx.attachComposerAutocomplete(ta);
+  const grow = () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 300) + 'px';
+    updateSendButton();
+  };
   const savedDraft = S.drafts.get(c.key);
   if (savedDraft) { ta.value = savedDraft; grow(); }
   const send = async () => {
     const text = replaceCodes(ta.value.trim());
+    const stagedFiles = stagedByChat.get(c.key) ?? [];
     if (!text && !stagedFiles.length) return;
+    if (cantMedia && stagedFiles.length) return toast('Уберите вложения, чтобы отправить текст');
     stopTyping();
     if (/^\/app(?:\s|$)/.test(text)) {
       const slug = appCommand(text);
@@ -2401,28 +2734,19 @@ function renderChat() {
         if (!a.published) return toast('Сначала опубликуй приложение в «Мои приложения»');
       } catch (err) { toast((err as Error).message); return; }
     }
+    if (!ta.isConnected || c.key !== convKey()) return;
     const filesToSend = [...stagedFiles];
     const reply=replyId(c.key);
-    stagedFiles = [];
+    stagedByChat.delete(c.key);
     renderAttShelf();
-    S.drafts.delete(c.key);
+    outbox.draft(c.key, '');
     if (!filesToSend.length) {
       if (text) {
         ta.value = '';
         grow();
         noteUsed(text);
-        try {
-          if (c.to.channel) {
-            await api(`/api/channels/${encodeURIComponent(String(c.to.channel))}/messages`, { text, reply });
-          } else {
-            await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text, reply });
-          }
-          if (replyId(c.key) === reply) clearReply(c.key);
-        } catch (err) {
-          ta.value = text;
-          grow();
-          toast((err as Error).message);
-        }
+        outbox.add(c, text, reply);
+        if (reply) clearReply(c.key);
       }
       return;
     }
@@ -2451,33 +2775,37 @@ function renderChat() {
 
     let pendingText = text;
     if (pendingText && encodeURIComponent(pendingText).length > 2500) {
-      try {
-        await api(c.to.group ? '/api/group/messages' : '/api/dm/messages', { ...c.to, text: pendingText, reply });
-        if (replyId(c.key) === reply) clearReply(c.key);
-      } catch (err) { toast((err as Error).message); }
+      outbox.add(c, pendingText, reply);
+      if (reply) clearReply(c.key);
       pendingText = '';
     }
 
+    if (reply) clearReply(c.key);
     for (const b of batches) {
       for (const s of b.items) {
         const cap = pendingText;
         pendingText = '';
-        await uploadFile(c, s.file, { reply, album: b.album || undefined, text: cap || undefined });
+        uploadFile(c, s.file, { reply, album: b.album || undefined, text: cap || undefined });
         try { URL.revokeObjectURL(s.url); } catch {}
       }
     }
   };
-  ta.addEventListener('input', () => { S.drafts.set(c.key, ta.value); grow(); sendTyping(c, ta.value); });
+  $<HTMLFormElement>('#send').onsubmit = e => { e.preventDefault(); void send(); };
+  $('#send-btn').onpointerdown = e => e.preventDefault();
+  ta.addEventListener('input', () => { outbox.draft(c.key, ta.value); grow(); sendTyping(c, ta.value); });
   ta.addEventListener('keydown', (e) => {
     if (e.defaultPrevented) return; // Enter выбрал подсказку эмодзи/упоминания
     if (e.key === 'ArrowUp' && !ta.value.trim() && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       if (msgEditPin?.editLastOwnMessage()) { e.preventDefault(); return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (enterSends() || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void send();
+    }
   });
   renderAttShelf();
   renderPinBar();
-  ta.focus();
+  if (!narrow.matches && !matchMedia('(pointer: coarse)').matches) ta.focus({ preventScroll: true });
   renderMessages({ scroll: 'bottom' });
   renderProfile();
   renderCallPreview();
@@ -2502,7 +2830,8 @@ function insertText(ta: HTMLTextAreaElement | HTMLInputElement, text: string, fr
 
 // Кнопка выбора эмодзи у поля и подсказки «:код» (ac — список подсказок; без него — только кнопка)
 function bindEmoji(ta: HTMLTextAreaElement | HTMLInputElement, btn: HTMLElement, ac?: HTMLElement) {
-  btn.onmouseenter = () => { btn.querySelector('.emo')!.textContent = EMO_BTN[Math.floor(Math.random() * EMO_BTN.length)]; };
+  const emoji = btn.querySelector('.emo');
+  if (emoji) btn.onmouseenter = () => { emoji.textContent = EMO_BTN[Math.floor(Math.random() * EMO_BTN.length)]; };
   btn.onclick = () => openEmojiPicker(btn, (u) => insertText(ta, u));
   if (!ac) return;
   const el: HTMLElement = ta; // у объединения типов addEventListener не знает KeyboardEvent
@@ -2556,8 +2885,9 @@ function bindEmoji(ta: HTMLTextAreaElement | HTMLInputElement, btn: HTMLElement,
 }
 
 const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
+const timeStamp = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' });
 function stamp(t: number) {
-  const hm = new Date(t).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+  const hm = timeStamp.format(t);
   if (sameDay(t, Date.now())) return 'сегодня в ' + hm;
   if (sameDay(t, Date.now() - 864e5)) return 'вчера в ' + hm;
   return new Date(t).toLocaleDateString('ru') + ' ' + hm;
@@ -2670,13 +3000,13 @@ function openGifPicker(btn: HTMLElement, c: Conv) {
         <div class="gp-g" data-h="${g.hash}" title="Отправить" style="aspect-ratio:${g.w && g.h ? `${g.w}/${g.h}` : '1'}">
           <img src="${esc(gifUrl(g.hash))}" loading="lazy" alt="" draggable="false">
           <button class="gif-fav on" data-unfav="${g.hash}" title="Убрать из избранного">${ic('star', 18)}</button></div>`).join('')}</div>`
-        : `<div class="gp-empty">${ic('starOutline', 48)}<p>Здесь будут ваши гифки. Нажмите ☆ на любой гифке в чате или загрузите свою с компьютера.</p></div>`}</div>`;
+        : `<div class="gp-empty">${ic('starOutline', 48)}<p>Нажмите ☆ на гифке в чате, чтобы сохранить её здесь, или загрузите свою.</p></div>`}</div>`;
   });
   draw();
   document.body.append(el);
   const r = btn.getBoundingClientRect();
-  el.style.right = Math.max(8, innerWidth - r.right - 8) + 'px';
-  el.style.bottom = innerHeight - r.top + 14 + 'px';
+  el.style.left = Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, r.right - el.offsetWidth + 8)) + 'px';
+  el.style.top = Math.max(8, Math.min(innerHeight - el.offsetHeight - 8, r.top - el.offsetHeight - 12)) + 'px';
   el.onclick = async (e) => {
     const t = e.target as HTMLElement;
     const un = t.closest<HTMLElement>('[data-unfav]');
@@ -2689,7 +3019,11 @@ function openGifPicker(btn: HTMLElement, c: Conv) {
     const g = t.closest<HTMLElement>('.gp-g');
     if (!g) return;
     closeGifPicker();
-    try { await api('/api/gifs/send', { ...c.to, hash: g.dataset.h }); } catch (err) { toast((err as Error).message); }
+    try {
+      const reply = replyId(c.key);
+      receiveSent(c, await api('/api/gifs/send', { ...c.to, hash: g.dataset.h, reply }));
+      if (replyId(c.key) === reply) clearReply(c.key);
+    } catch (err) { toast((err as Error).message); }
   };
   el.onchange = async (e) => {
     const inp = e.target as HTMLInputElement;
@@ -2727,21 +3061,69 @@ function linkify(html: string): string {
   });
 }
 
-function renderUpload(u: Upload) {
-  const pct = u.size ? Math.min(100, (u.sent / u.size) * 100) : 0;
-  return `
-    <div class="msg cont up" data-up="${u.key}">
-      <div class="att">
-        <span class="att-ic">${ic('file', 30)}</span>
-        <div class="att-n"><b title="${esc(u.name)}">${esc(u.name)}</b>
-          <div class="up-bar"><i style="width:${pct}%"></i></div>
-          <span class="up-txt">${fsize(u.sent)} из ${fsize(u.size)}</span></div>
-        <button class="att-dl" data-act="upcancel" data-id="${u.key}" title="Отменить">${ic('close', 22)}</button>
-      </div>
+function renderUpload(item: Pending) {
+  const { file, sent } = item.attachment!;
+  const pct = Math.min(100, 100 * sent / file.size);
+  const label = item.state === 'failed' ? item.error : item.state === 'waiting'
+    ? (navigator.onLine ? 'В очереди' : 'Ожидает подключения')
+    : sent >= file.size ? 'Обработка…' : fsize(sent) + ' из ' + fsize(file.size);
+  return `<div class="pending-msg file-transfer ${item.state}" data-up="${item.id}">
+    ${item.text ? `<p>${esc(item.text)}</p>` : ''}
+    <div class="upload-name">${ic('file', 17)}<b>${esc(file.name)}</b></div>
+    ${item.state === 'sending' ? `<div class="up-bar"><i style="width:${pct}%"></i></div>` : ''}
+    <div role="status"><span class="up-txt">${esc(label || '')}</span>
+      ${item.state === 'failed' ? `<button data-act="retry-send" data-pending="${item.id}">Повторить</button>` : ''}
+      <button data-act="discard-send" data-pending="${item.id}">${item.state === 'failed' ? 'Убрать' : 'Отменить'}</button>
+    </div>
+  </div>`;
+}
+
+function pendingMarkup(key: string) {
+  return outbox.list(key).map(item => {
+    if (item.attachment) return renderUpload(item);
+    const label = item.state === 'failed' ? item.error : item.state === 'waiting' ? (navigator.onLine && socket.connected ? 'В очереди' : 'Ожидает подключения') : 'Отправка…';
+    return `<div class="pending-msg ${item.state}" role="status">
+      <p>${esc(item.text)}</p><div><span>${esc(label || '')}</span>
+      ${item.state === 'failed' ? `<button data-act="retry-send" data-pending="${item.id}">Повторить</button>` : ''}
+      ${item.state !== 'sending' ? `<button data-act="discard-send" data-pending="${item.id}">Убрать</button>` : ''}</div>
     </div>`;
+  }).join('');
+}
+
+function refreshPending(key: string) {
+  const box = document.getElementById('msgs');
+  if (!box || convKey() !== key) return;
+  const markup = pendingMarkup(key);
+  const previous = box.querySelectorAll(':scope > .pending-msg');
+  if (!previous.length && !markup) return;
+  previous.forEach(el => el.remove());
+  if (markup) box.insertAdjacentHTML('beforeend', markup);
+  if (msgStick) box.scrollTop = box.scrollHeight;
 }
 
 let msgStick = true; // лента прокручена до конца — новые сообщения держим в поле зрения
+let unreadMarker: { key: string; after: number; through: number } | null = null;
+const streamResize = new ResizeObserver(entries => {
+  for (const { target } of entries) {
+    if (!target.isConnected || !target.clientHeight) continue;
+    if (target instanceof HTMLTextAreaElement) {
+      if (target === document.activeElement && target.selectionStart === target.value.length) {
+        target.scrollTop = target.scrollHeight;
+      }
+    } else if (msgStick) target.scrollTop = target.scrollHeight;
+  }
+});
+function bindHistoryScroll(box: HTMLElement, c: Conv) {
+  streamResize.disconnect();
+  streamResize.observe(box);
+  const input = document.querySelector('#send textarea');
+  if (input) streamResize.observe(input);
+  box.onscroll = () => {
+    msgStick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (box.scrollTop < 100 && hasOlder(c.key)) void loadOlderMsgs(c);
+  };
+  box.addEventListener('load', () => { if (msgStick) box.scrollTop = box.scrollHeight; }, true);
+}
 // Системное сообщение группы: «X добавил(а) Y в группу» и т.п.
 function renderSys(m: Msg, who: string) {
   const b = (s: string) => `<b>${esc(s)}</b>`;
@@ -2750,11 +3132,13 @@ function renderSys(m: Msg, who: string) {
   let text = '';
   switch (m.kind) {
     case 'create':
-      icon = 'arrowIn'; cls = 'in'; text = `${b(who)} создал(а) группу.`; break;
+      icon = 'arrowIn'; cls = 'in';
+      text = m.sender === S.me?.id ? 'Вы создали группу' : `Создатель группы — ${b(who)}`;
+      break;
     case 'add':
       icon = 'arrowIn'; cls = 'in'; text = `${b(who)} добавил(а) ${b(m.text)} в группу.`; break;
     case 'leave':
-      icon = 'arrowOut'; cls = 'out'; text = `${b(m.text)} покинул(а) группу.`; break;
+      icon = 'arrowOut'; cls = 'out'; text = `${b(m.text)} больше не в группе`; break;
     case 'kick':
       icon = 'arrowOut'; cls = 'out'; text = `${b(who)} исключил(а) ${b(m.text)} из группы.`; break;
     case 'ban': {
@@ -2784,15 +3168,17 @@ function renderSys(m: Msg, who: string) {
     case 'mute': {
       const [target, dur] = (m.text || '').split(':');
       const durSec = Number(dur) || 0;
-      const durStr = durSec >= 86400 ? `${Math.round(durSec / 86400)} дн.` : durSec >= 3600 ? `${Math.round(durSec / 3600)} ч.` : `${Math.round(durSec / 60)} мин.`;
+      const durStr = durSec >= 86400 ? `${Math.round(durSec / 86400)} дн.`
+        : durSec >= 3600 ? `${Math.round(durSec / 3600)} ч.`
+        : durSec >= 60 ? `${Math.round(durSec / 60)} мин.` : `${durSec} с.`;
       icon = 'mute'; cls = 'out';
-      text = `${b(who)} замутил(а) ${b(target || m.text)} на ${durStr}.`;
+      text = `${b(who)} ограничивает отправку сообщений для ${b(target || m.text)} на ${durStr}`;
       break;
     }
     case 'unmute': {
       const [target] = (m.text || '').split(':');
       icon = 'volume'; cls = 'in';
-      text = `${b(who)} снял(а) мут с ${b(target || m.text)}.`;
+      text = `${b(who)} разрешает ${b(target || m.text)} снова писать в группе`;
       break;
     }
     case 'transfer':
@@ -2800,7 +3186,7 @@ function renderSys(m: Msg, who: string) {
     case 'rename':
       icon = 'edit'; cls = ''; text = m.text ? `${b(who)} изменил(а) название группы: ${b(m.text)}` : `${b(who)} убрал(а) название группы.`; break;
     case 'call':
-      icon = 'phone'; cls = 'in'; text = `${b(who)} начал(а) звонок.`; break;
+      icon = 'phone'; cls = 'in'; text = m.sender === S.me?.id ? 'Вы начали звонок' : `Звонок от ${b(who)}`; break;
     case 'pin': {
       const idx = (m.text || '').indexOf(':');
       const mid = idx > 0 ? Number(m.text.slice(0, idx)) : 0;
@@ -2853,10 +3239,10 @@ function groupMessagesForRender(msgsList: Msg[]): RenderItem[] {
 function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id, receipt = '') {
   const n = items.length;
   const ids = items.map((x) => x.id).join(' ');
-  const canPin = canPinMsg(g);
+  const canPin = S.channelId ? canChannel('PIN_MESSAGES') : canPinMsg(g);
   const tiles = items.map((x) => {
     const f = x.file!;
-    const canDel = x.sender === meId || (g && isGroupAdmin(g));
+    const canDel = x.sender === meId || (g && isGroupAdmin(g)) || (x.channel && canChannel('MANAGE_MESSAGES'));
     return `
       <div class="album-tile" data-act="view" data-fid="${f.id}" title="${esc(f.name)}">
         <img data-fid="${f.id}" src="${esc(fileUrl(f))}" alt="${esc(f.name)}" draggable="false">
@@ -2874,7 +3260,6 @@ function renderAlbumGrid(items: Msg[], g?: Group, meId = S.me!.id, receipt = '')
   return receipt ? `<div class="msg-media-row"><div class="msg-media-content">${grid}</div>${receipt}</div>` : grid;
 }
 
-const messageMarkup = new WeakMap<HTMLElement, string>();
 function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepend' } = {}) {
   const box = document.getElementById('msgs');
   const c = conv();
@@ -2888,14 +3273,23 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
   const p = S.peer;
   const g = S.gid ? group(S.gid) : undefined;
   const ch = S.channelId ? srv?.getActiveChannel() : null;
-  const msgsList = S.msgs.get(c.key) || [];
-  const hasMore = S.hasMore.get(c.key) === true;
+  if (!p && !g && !ch) return;
+  const manageMessages = ch ? canChannel('MANAGE_MESSAGES') : !!(g && isGroupAdmin(g));
+  const canReply = !!document.getElementById('send');
+  const view = new HistoryView(box);
+  const history = S.msgs.get(c.key) || [];
+  const msgsList = history.length > visibleHistory ? history.slice(-visibleHistory) : history;
+  const hasMore = hasOlder(c.key);
   let html = '';
-  if (hasMore && msgsList.length > 0) {
+  if (!S.msgs.has(c.key) && !syncErrors.has(c.key)) {
+    html = '<div class="history-loading" role="status"><span class="spin"></span>Загружаем сообщения…</div>';
+  } else if (syncErrors.has(c.key) && !msgsList.length) {
+    html = '';
+  } else if (hasMore && msgsList.length > 0) {
     html += `<div id="loadmore" class="load-more ${S.loadingMore.has(c.key) ? 'busy' : ''}"><button type="button" class="btn sm sec" data-act="loadmore"><span class="spin"></span>Загрузить предыдущие сообщения</button></div>`;
   } else if (ch) {
-    html = `<div class="intro"><div class="av grp" style="--s:80px;--c:var(--accent);font-size:40px;font-weight:700">#</div><h1>Добро пожаловать в #${esc(ch.name)}!</h1>
-      <p>${ch.topic ? esc(ch.topic) : `Это начало канала <b>#${esc(ch.name)}</b>.`}</p></div>`;
+    html = `<div class="intro"><div class="intro-hash">#</div><h1>${esc(ch.name)}</h1>
+      <p>${ch.topic ? esc(ch.topic) : 'Начало истории канала'}</p></div>`;
   } else if (msgsList.length === 0 && mascotOn()) {
     html = `<div class="intro intro-empty-nova">
       <img src="${novaWave}" class="nova-chat-img" alt="Нова" draggable="false">
@@ -2905,20 +3299,19 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
     </div>`;
   } else {
     html = p
-      ? `<div class="intro">${avatar(p, 80)}<h1>${esc(uname(p))}</h1><div class="intro-u">${esc(p.username)}</div>
-          <p>Это начало истории ваших личных сообщений с <b>${esc(uname(p))}</b>.</p></div>`
-      : `<div class="intro">${gavatar(g!, 80)}<h1>${esc(c.name)}</h1>
-          ${g?.description ? `<p class="intro-desc">${esc(g.description)}</p>` : ''}
-          <p>Добро пожаловать в начало группы <b>${esc(c.name)}</b>.</p></div>`;
+      ? `<div class="intro">${avatar(p, 64)}<h1>${esc(uname(p))}</h1><p>@${esc(p.username)} · ${msgsList.length ? 'Начало переписки' : 'Напишите первое сообщение'}</p></div>`
+      : `<div class="intro">${gavatar(g!, 64)}<h1>${esc(c.name)}</h1>
+          <p>${g?.description ? esc(g.description) : 'Начало группового чата'}</p></div>`;
   }
   // автор: в группе — участник (или ник из сообщения, если он уже вышел)
   const author = (m: Msg): User => m.sender === me.id ? me : p ?? userById(m.sender) ?? { id: m.sender, username: m.sname || '???' };
   let prev: Msg | null = null;
   let last = 0; // время предыдущего сообщения — для разделителя дней
+  let marker = unreadMarker?.key === c.key ? unreadMarker : null;
   for (const item of groupMessagesForRender(msgsList)) {
     const m = item.kind === 'album' ? item.items[0] : item.m;
     if (!last || !sameDay(last, m.created))
-      html += `<div class="day"><span>${new Date(m.created).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' })}</span></div>`;
+      html += `<div class="day"><span>${sameDay(m.created, Date.now()) ? 'Сегодня' : new Date(m.created).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' })}</span></div>`;
     last = m.created;
     if (item.kind === 'sys') {
       html += renderSys(m, uname(author(m)));
@@ -2928,34 +3321,45 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
     const isAlbum = item.kind === 'album';
     const lastItem = isAlbum ? item.items[item.items.length - 1] : m;
     const anyPinned = isAlbum ? item.items.some((x) => !!(x.pinned_at || x.pinned)) : !!(m.pinned_at || m.pinned);
-    const actions = isAlbum ? '' : messageTools(m, { canDel: m.sender === me.id || !!(g && isGroupAdmin(g)), canPin: !ch && canPinMsg(g) });
+    if (marker && lastItem.id > marker.after && m.id <= marker.through && m.sender !== me.id) {
+      html += chatUx?.renderUnreadDivider('Новые сообщения') ?? '';
+      marker = null;
+      prev = null;
+    }
+    view.append(html);
+    html = '';
+    const actions = isAlbum ? '' : messageTools(m, { canReply, canDel: m.sender === me.id || manageMessages, canPin: !ch && canPinMsg(g) });
     const bodyHtml = isAlbum
       ? replyMarkup(m) + renderAlbumGrid(item.items, g, me.id, receiptMarkup(lastItem))
       : (() => {
-          const link = m.text ? imageLink(m.text) : '';
+          const link = !m.poll && m.text ? imageLink(m.text) : '';
           const receipt = receiptMarkup(m);
-          const card = !link && m.text ? appCard(m.text) : '';
+          const pollHtml = m.poll && tp ? tp.renderPollCard(m.poll, String(me.id)) : '';
+          const card = pollHtml || (!link && m.text ? appCard(m.text) : '');
           const lcards = !link && m.text && !card ? linkCards(m.text) : '';
           const trailing = link
             ? `<div class="att-media link"><img src="${esc(link)}" alt="${esc(m.text)}" title="${esc(m.text)}" referrerpolicy="no-referrer" draggable="false"></div>`
             : (card || lcards) + (m.file ? renderAtt(m.file) : '');
           const editedBadge = msgEditPin ? msgEditPin.renderEditedBadge(m.edited) : '';
-          const para = !link && m.text && !card
-            ? `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${renderMarkdown(m.text, markdownOpts())}${editedBadge}${!trailing ? receipt : ''}</p>`
-            : '';
+          const text = !link && m.text && !card ? renderMarkdown(m.text, markdownOpts()) : '';
+          const body = text + editedBadge + (!trailing ? receipt : '');
+          // Block-level Markdown cannot be a child of a paragraph. Keep one editable body.
+          const para = !text ? '' : /<(?:div|blockquote|ul)\b/.test(text)
+            ? `<div class="md-body">${body}</div>`
+            : `<p${isJumbo(m.text) ? ' class="jumbo"' : ''}>${body}</p>`;
           const tail = trailing
             ? (receipt ? `<div class="msg-media-row"><div class="msg-media-content">${trailing}</div>${receipt}</div>` : trailing)
             : (!para && receipt ? receipt : '');
-          const pollHtml = m.poll && tp ? tp.renderPollCard(m.poll, String(me.id)) : '';
           const rxHtml = m.reactions?.length && reactions ? reactions.renderReactions(String(m.id), m.reactions, String(me.id)) : '';
-          const threadHtml = m.threadCount && tp ? tp.renderThreadBadge(String(m.id), m.threadCount, m.threadId) : '';
-          return replyMarkup(m) + para + tail + pollHtml + rxHtml + threadHtml;
+          const threadHtml = (m.threadId || m.threadCount) && tp ? tp.renderThreadBadge(String(m.id), m.threadCount ?? 0, m.threadId) : '';
+          const forwarded = m.forwardedFrom ? `<div class="message-forwarded">${ic('forward', 14)}Переслано</div>` : '';
+          return forwarded + replyMarkup(m) + para + tail + rxHtml + threadHtml;
         })();
     const pinBadge = anyPinned ? `<span class="pin-badge" title="Закреплено">${ic('pin', 12)}</span>` : '';
     const extraAttrs = isAlbum ? `data-album-ids="${item.items.map((x) => x.id).join(' ')}"` : '';
     // подряд идущие сообщения одного автора в пределах 7 минут — одной группой, как в Discord
     if (prev && prev.sender === m.sender && m.created - prev.created < 7 * 60e3 && sameDay(prev.created, m.created)) {
-      html += `<div class="msg cont ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<time>${new Date(m.created).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })}</time>${pinBadge}${bodyHtml}</div>`;
+      view.append(`<div class="msg cont ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<time>${timeStamp.format(m.created)}</time>${pinBadge}${bodyHtml}</div>`, m.id);
     } else {
       const u = author(m);
       const who = `data-act="user" data-id="${u.id}"`;
@@ -2968,36 +3372,14 @@ function renderMessages(opts: { scroll?: 'bottom' | 'auto' | 'preserve' | 'prepe
           else if (mem.role === 'admin') badgeHtml += `<span class="mem-adm" title="Администратор группы">${ic('shield', 14)}</span>`;
         }
       }
-      html += `<div class="msg head ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<span class="mav" ${who}>${avatar(u, 40)}</span><div class="mh"><b ${who}>${esc(uname(u))}</b>${badgeHtml}<time>${stamp(m.created)}</time>${pinBadge}</div>${bodyHtml}</div>`;
+      view.append(`<div class="msg head ${anyPinned ? 'pinned' : ''}" data-mid="${m.id}" ${extraAttrs}>${actions}<span class="mav" ${who}>${avatar(u, 40)}</span><div class="mh"><b ${who}>${esc(uname(u))}</b>${badgeHtml}<time>${stamp(m.created)}</time>${pinBadge}</div>${bodyHtml}</div>`, m.id);
     }
     prev = item.kind === 'album' ? item.items[item.items.length - 1] : m;
   }
-  html += S.uploads.filter((u) => u.conv === c.key).map(renderUpload).join('');
-  // уже показанные картинки и плееры переносим в новую разметку как есть:
-  // не перекачиваются, а видео/музыка не останавливаются, когда приходит новое сообщение
-  const keep = new Map([...box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], .audio-player[data-fid]')].map((el) => [el.dataset.fid!, el]));
-  // Keep unchanged message nodes attached: detaching an iframe restarts its game.
-  const template = document.createElement('template');
-  template.innerHTML = html;
-  const existing = new Map([...box.querySelectorAll<HTMLElement>(':scope > [data-mid]')].map((el) => [el.dataset.mid!, el]));
-  const next = [...template.content.children].map((node) => {
-    const el = node as HTMLElement, markup = el.outerHTML;
-    const old = existing.get(el.dataset.mid!);
-    if (old && messageMarkup.get(old) === markup) return old;
-    messageMarkup.set(el, markup);
-    return el;
-  });
-  const retained = new Set(next);
-  for (const el of [...box.children]) if (!retained.has(el as HTMLElement)) el.remove();
-  let cursor = box.firstChild;
-  for (const el of next) {
-    if (el === cursor) cursor = cursor.nextSibling;
-    else box.insertBefore(el, cursor);
-  }
-  box.querySelectorAll<HTMLElement>('img[data-fid], video[data-fid], .audio-player[data-fid]').forEach((el) => {
-    const old = keep.get(el.dataset.fid!);
-    if (old && old !== el) el.replaceWith(old);
-  });
+  if (syncErrors.has(c.key)) html += `<div class="history-error" role="status">${esc(syncErrors.get(c.key)!)} <button data-act="retry-history">Обновить историю</button></div>`;
+  html += pendingMarkup(c.key);
+  view.append(html);
+  view.commit();
   if (scrollMode === 'prepend') {
     box.scrollTop = Math.max(0, box.scrollHeight - prevBottom);
   } else if (scrollMode === 'preserve' || (scrollMode === 'auto' && !wasStick)) {
@@ -3072,12 +3454,6 @@ function floatPlay(src: 'yt' | 'sp', id: string, t = 0) {
 }
 
 // ---------- файлы ----------
-let upSeq = 0;
-
-function sendFiles(c: Conv, files: FileList | File[]) {
-  stageFiles(files);
-}
-
 // Размер картинки/видео для превью (читаем локальный файл, на сервер это не уходит)
 function mediaSize(file: File): Promise<[number, number] | null> {
   const img = IMG_RE.test(file.type);
@@ -3102,60 +3478,11 @@ function mediaSize(file: File): Promise<[number, number] | null> {
   });
 }
 
-function finishUpload(up: Upload, err?: string) {
-  const i = S.uploads.indexOf(up);
-  if (i < 0) return;
-  S.uploads.splice(i, 1);
-  document.querySelector(`[data-up="${up.key}"]`)?.remove();
-  if (err) toast(err);
-}
-
-// Файл уходит на сервер одним запросом; сообщение с ним придёт обоим через WebSocket
-function uploadFile(c: Conv, file: File, opts: { reply?: number; media?: string; duration?: number; album?: string; text?: string } = {}): Promise<void> {
-  const reply = opts.reply ?? replyId(c.key);
-  if (!file.size) { toast(`«${file.name}» — пустой файл (папки отправить нельзя)`); return Promise.resolve(); }
-  if (file.size > MAX_FILE) { toast(`«${file.name}» больше ${MAX_FILE / 1048576} МБ`); return Promise.resolve(); }
-  const up: Upload = { key: ++upSeq, conv: c.key, name: file.name, size: file.size, sent: 0, xhr: new XMLHttpRequest() };
-  S.uploads.push(up);
-  if (convKey() === c.key) renderMessages({ scroll: 'auto' });
-  return mediaSize(file).then((dims) => {
-    if (up.cancelled) return;
-    const qs = new URLSearchParams({ ...Object.fromEntries(Object.entries(c.to).map(([k, v]) => [k, String(v)])), name: file.name });
-    if (reply) qs.set('reply', String(reply));
-    if (opts.media) qs.set('media', opts.media);
-    if (opts.duration) qs.set('duration', String(opts.duration));
-    if (dims) { qs.set('w', String(dims[0])); qs.set('h', String(dims[1])); }
-    if (opts.album) qs.set('album', opts.album);
-    if (opts.text) qs.set('text', opts.text);
-    const xhr = up.xhr;
-    const fail = (why: string) => `Не удалось отправить «${file.name}»: ${why}`;
-    return new Promise<void>((resolve) => {
-      xhr.open('POST', `${S.server}/api/dm/file?${qs}`);
-      xhr.setRequestHeader('Authorization', 'Bearer ' + S.token);
-      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-      xhr.upload.onprogress = (e) => {
-        up.sent = e.loaded;
-        const row = document.querySelector(`[data-up="${up.key}"]`);
-        if (!row) return;
-        $('.up-bar i', row).style.width = `${Math.min(100, (e.loaded / up.size) * 100)}%`;
-        $('.up-txt', row).textContent = e.loaded >= up.size ? 'Обработка…' : `${fsize(e.loaded)} из ${fsize(up.size)}`;
-      };
-      xhr.onload = () => {
-        if (xhr.status === 200) {
-          if (replyId(c.key) === reply) clearReply(c.key);
-          finishUpload(up);
-          return resolve();
-        }
-        let why = 'HTTP ' + xhr.status;
-        try { why = JSON.parse(xhr.responseText).error || why; } catch {}
-        finishUpload(up, fail(why));
-        resolve();
-      };
-      xhr.onerror = () => { finishUpload(up, fail('нет связи с сервером')); resolve(); };
-      xhr.onabort = () => { finishUpload(up); resolve(); };
-      xhr.send(file);
-    });
-  });
+function uploadFile(c: Conv, file: File, opts: { reply?: number; media?: string; duration?: number; album?: string; text?: string } = {}) {
+  if (!file.size) return toast('Невозможно отправить пустой файл');
+  if (file.size > MAX_FILE) return toast(`Файл больше ${MAX_FILE / 1048576} МБ`);
+  const { text, reply, ...meta } = opts;
+  outbox.add(c, text || '', reply, { file, ...meta, sent: 0 });
 }
 
 // Просмотр картинки во весь экран (с перелистыванием альбома или всех фото беседы)
@@ -3247,13 +3574,12 @@ function renderProfile() {
     .map((g) => `<div class="pf-row" data-act="gopen" data-id="${g.id}">${gavatar(g, 32)}<span>${esc(gname(g))}</span></div>`);
   const friends = (prof?.mutualFriends ?? []).map(friend).filter((u): u is User => !!u)
     .map((u) => `<div class="pf-row" data-act="user" data-id="${u.id}">${avatar(u, 32, true)}<span>${esc(uname(u))}</span></div>`);
-  const blocked = !!chatUx?.isUserBlocked(p.id);
+  if (box.querySelector('#pf-note-host :focus') && box.querySelector(`[data-act="fullprofile"][data-id="${p.id}"]`)) return;
   box.innerHTML = `
     <div class="pf">
       ${cardHtml(p, 'side', infoHtml(p) + '<div class="pc-sec" id="pf-note-host"></div>' + (groups.length || friends.length
         ? `<div class="pc-sec pf-muts">${mutual('Общие группы', groups)}${mutual('Общие друзья', friends)}</div>` : ''))}
       <button class="pf-btn" data-act="fullprofile" data-id="${p.id}">Открыть полный профиль</button>
-      <button class="pf-btn ${blocked ? '' : 'red'}" data-act="blockuser" data-id="${p.id}">${ic('ban', 16)}${blocked ? 'Разблокировать' : 'Заблокировать'}</button>
     </div>`;
   const noteHost = document.getElementById('pf-note-host');
   if (noteHost && chatUx) noteHost.append(chatUx.renderUserNoteBox(p.id));
@@ -3406,7 +3732,7 @@ setInterval(() => {
 // игру по базе Discord. Отправляем, только когда список поменялся, и заново после переподключения
 let procsSent = '';
 async function scanGames() {
-  if (!tauri || ANDROID || S.ws?.readyState !== WebSocket.OPEN) return;
+  if (!tauri || localPreview || ANDROID || !socket.connected) return;
   const off = store.get('games') === '0';
   let procs: { p: string; t: number; steam: [string, string] | null }[] | null = null;
   if (!off) {
@@ -3415,7 +3741,7 @@ async function scanGames() {
   }
   const sig = procs ? JSON.stringify(procs) : 'off';
   if (sig === procsSent) return;
-  if (S.ws?.readyState !== WebSocket.OPEN) return;
+  if (!socket.connected) return;
   wsSend({ type: 'procs', procs });
   procsSent = sig;
 }
@@ -3433,10 +3759,12 @@ async function loadProfile(id: number) {
 }
 
 // Новые данные человека — во все места, где он у нас есть (друзья, заявки, участники групп, звонок)
-function mergeUser(u: User) {
+function mergeUser(u: Partial<User> & { id: number }) {
   const copies = [...S.friends.friends, ...S.friends.incoming, ...S.friends.outgoing, ...S.groups.flatMap((g) => g.members),
     S.peer, C.peer, C.incoming, S.profiles.get(u.id)].filter((x): x is User => x?.id === u.id);
   for (const x of new Set(copies)) Object.assign(x, u);
+  srv?.updateMember(u.id === S.me?.id ? { ...u, status: S.me.status } : u);
+  return copies.length > 0;
 }
 
 // ---------- всплывающие окна профиля ----------
@@ -4268,7 +4596,7 @@ function openGroupMemberDialog(gid: number, uid: number) {
       try {
         await api('/api/groups/member/mute', { group: gid, user: uid, duration });
         await loadGroups();
-        toast(duration > 0 ? 'Участник замучен' : 'Мут снят');
+        toast(duration > 0 ? 'Отправка сообщений ограничена' : 'Ограничение снято');
         closeDlg();
       } catch (err) { toast((err as Error).message); }
     };
@@ -4307,56 +4635,158 @@ function openGroupMemberDialog(gid: number, uid: number) {
 }
 
 // ---------- realtime ----------
-function connectWs() {
-  const ws = new WebSocket(S.server.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(S.token));
-  S.ws = ws;
-  ws.onopen = () => {
-    renderUserbar();
-    loadFriends().catch(() => {});
-    loadGroups().catch(() => {});
-    loadConversations();
-    const current=conv();
-    if(current){
-      loadReads(current);
-      const url = current.to.channel
-        ? `/api/channels/${encodeURIComponent(String(current.to.channel))}/messages`
-        : current.to.group
-          ? '/api/group/messages?group=' + current.to.group
-          : '/api/dm/messages?peer=' + current.to.peer;
-      api(url).then((raw: any) => {
-        const messages: Msg[] = current.to.channel
-          ? (Array.isArray(raw) ? raw : raw?.messages || []).map((m: any) => normalizeChannelMsg(m, String(current.to.channel)))
-          : raw;
-        S.msgs.set(current.key, messages);
-        if (convKey() === current.key) renderMessages();
-      }).catch(() => {});
-    }
-    // сервер узнаёт, кто в групповом звонке / голосовом канале, по соединению — после обрыва напоминаем
-    if (C.channelId && C.state !== 'idle') syncVoiceChannelState(true);
-    if (C.gid && C.state !== 'idle') wsSend({ type: 'gcall_join', group: C.gid, ring: false });
-    if (C.peer && C.room && C.state !== 'idle') wsSend({ type: 'dcall_join', peer: C.peer.id });
-    if (afk) wsSend({ type: 'afk', afk: true });
-    if (P.conv) wsSend({ type: 'party_join', conv: P.conv });
-    const ck = convKey();
-    if (ck) wsSend({ type: 'party_peek', conv: ck });
-    const c = conv();
-    if (c) syncConv(c);
-    procsSent = '';
-    scanGames();
-  };
-  ws.onmessage = (e) => onEvent(JSON.parse(e.data));
-  ws.onclose = () => {
-    if (S.ws !== ws) return;
+let directoryAt = 0;
+function loadDirectory() {
+  directoryAt = Date.now();
+  void loadFriends().catch(() => {});
+  void loadGroups().catch(() => {});
+  void loadConversations();
+  void loadGifs();
+  void srv?.loadServers();
+  void chatUx?.loadConvSettings();
+  void chatUx?.loadNotes();
+  void loadBookmarkIds();
+  void chatUx?.loadBlocked().catch(() => {});
+}
+
+const linkText = () => socket.fallback ? 'Чат обновляется с задержкой' : ({
+  connecting: 'Подключаемся…', retrying: 'Восстанавливаем связь…', offline: 'Нет подключения к сети',
+  connected: 'Подключено', stopped: 'Нет связи',
+})[socket.status];
+
+let bannerTimer = 0;
+function showLinkState() {
+  const banner = document.getElementById('link-banner');
+  if (!banner || !S.me) return;
+  const online = socket.connected;
+  const label = linkText();
+  const status = document.getElementById('network-status');
+  if (status) {
+    status.dataset.connected = String(online);
+    status.textContent = online && socket.latency !== undefined ? label + ' · ' + socket.latency + ' мс' : label;
+    const check = $<HTMLButtonElement>('#network-check');
+    check.textContent = online ? 'Проверить' : 'Подключиться';
+    check.disabled = socket.status === 'connecting';
+  }
+  if (banner.dataset.state === socket.status && banner.dataset.fallback === String(socket.fallback)) return;
+  banner.dataset.state = socket.status;
+  banner.dataset.fallback = String(socket.fallback);
+  clearTimeout(bannerTimer);
+  if (!online) {
     stopTyping();
     typingUsers.clear();
     renderTyping();
-    renderUserbar();
-    setTimeout(() => S.ws === ws && connectWs(), 2000);
-  };
+    $('span', banner).textContent = label;
+    if (socket.status === 'connecting' && !socket.fallback) bannerTimer = window.setTimeout(() => { banner.hidden = false; }, 1000);
+    else banner.hidden = false;
+  } else banner.hidden = true;
+  renderUserbar();
 }
-const wsSend = (m: object) => S.ws?.readyState === WebSocket.OPEN && S.ws.send(JSON.stringify(m));
-async function loadConversations(){
-  try{const rows:{key:string;last:number;unread:number}[]=await api('/api/conversations');for(const r of rows){S.activity.set(r.key,Math.max(S.activity.get(r.key)||0,r.last));if(r.unread)S.unread.set(r.key,r.unread);else S.unread.delete(r.key);}renderFriends();}catch{}
+
+let polledChat = '';
+let polledAt = 0;
+const socket: Realtime = new Realtime({
+  url: () => S.server.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(S.token),
+  change: showLinkState,
+  expired: () => { logout(); toast('Сеанс завершён. Войдите снова.'); },
+  message: onEvent,
+  poll: () => loadConversations(true),
+  polled: () => {
+    outbox.flush();
+    const c = conv();
+    if (!c || document.hidden) return;
+    const latest = S.msgs.get(c.key)?.at(-1)?.id ?? 0;
+    const stale = polledChat !== c.key || Date.now() - polledAt >= 25000;
+    if (stale || syncErrors.has(c.key) || latest !== (S.activity.get(c.key) ?? 0)) {
+      polledChat = c.key;
+      polledAt = Date.now();
+      void syncConv(c);
+      void loadReads(c);
+    }
+  },
+  ready: (reconnected) => {
+    polledChat = '';
+    // Start the HTTP directory immediately at login, even when a proxy delays WebSocket.
+    if (reconnected || Date.now() - directoryAt > 1500) loadDirectory();
+    resumeCallPresence();
+    if (afk) wsSend({ type: 'afk', afk: true });
+    if (P.conv) wsSend({ type: 'party_join', conv: P.conv });
+    const c = conv();
+    if (c) {
+      if (!c.to.channel) wsSend({ type: 'party_peek', conv: c.key });
+      void loadReads(c);
+      void syncConv(c, true);
+    }
+    outbox.flush();
+    procsSent = '';
+    void scanGames();
+  },
+});
+const wsSend = (m: object) => socket.send(m);
+
+function unreadCount(key: string) {
+  return (key.startsWith('c') ? srv?.getChannelUnread(key.slice(1)) : S.unread.get(key)) ?? 0;
+}
+
+function setUnreadCount(key: string, count: number) {
+  if (key.startsWith('c')) srv?.setUnread(key.slice(1), count);
+  else if (count > 0) S.unread.set(key, count);
+  else S.unread.delete(key);
+}
+
+function confirmRead(key: string, id: number) {
+  if (!S.me || !id || (S.readThrough.get(key) ?? 0) >= id) return;
+  S.readThrough.set(key, id);
+  const previous = unreadCount(key);
+  if (!previous) return;
+  // An older read receipt can cross a newer incoming message in transit.
+  if (id >= (S.activity.get(key) ?? 0)) setUnreadCount(key, 0);
+  else {
+    const list = S.msgs.get(key);
+    if (!list?.length || list[0].id > id || list[list.length - 1].id !== S.activity.get(key)) {
+      void loadConversations();
+      return;
+    }
+    const remaining = list.filter(m => m.id > id && !m.kind && m.sender !== S.me?.id).length;
+    setUnreadCount(key, remaining);
+  }
+  if (unreadCount(key) !== previous) {
+    renderDmList();
+    renderRail();
+    if (key.startsWith('c') && srv?.isInServer()) renderSidebar();
+  }
+}
+
+let conversationRequest = 0;
+async function loadConversations(poll = false) {
+  const ticket = ++conversationRequest, session = S.session;
+  const before = new Map(S.activity);
+  try {
+    const result = poll ? await api('/api/conversations?sync=1', undefined, 8000, 0) : await api('/api/conversations');
+    if (ticket !== conversationRequest || session !== S.session || (poll && socket.connected)) return;
+    const rows: { key: string; last: number; read: number; unread: number; sender?: number; preview?: string }[] = result.conversations ?? result;
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      const read = S.readThrough.get(row.key) || 0;
+      // A removed last message can legitimately move the server cursor back.
+      if ((before.get(row.key) !== S.activity.get(row.key) && (S.activity.get(row.key) || 0) > row.last) || read > row.read) continue;
+      S.activity.set(row.key, row.last);
+      S.readThrough.set(row.key, row.read || 0);
+      if (row.preview) S.previews.set(row.key, { sender: row.sender || 0, text: row.preview });
+      else S.previews.delete(row.key);
+      setUnreadCount(row.key, row.unread);
+      if (row.unread && row.key === convKey() && !unreadMarker) {
+        unreadMarker = { key: row.key, after: row.read || 0, through: row.last };
+        renderMessages();
+      }
+    }
+    if (poll) {
+      renderDmList();
+      renderRail();
+    } else renderFriends();
+    if (srv?.isInServer()) renderSidebar();
+    return { delivery: result.delivery === true };
+  } catch {}
 }
 function systemNotify(title:string,body:string,onClick?:()=>void){
   if(store.get('notify')==='0')return;
@@ -4380,14 +4810,104 @@ setInterval(() => {
 }, 30e3);
 
 // Уведомление в системе о сообщении, пока окно свёрнуто или не в фокусе (выключается в настройках)
+const outbox = new Outbox<Msg>({
+  async send(item) {
+    if (item.attachment) {
+      const { file } = item.attachment;
+      const { server, token } = S;
+      const dims = await mediaSize(file);
+      return upload<Msg>(server, token, item, dims, sent => {
+        item.attachment!.sent = sent;
+        const row = document.querySelector(`[data-up="${item.id}"]`);
+        if (!row) return;
+        $('.up-bar i', row).style.width = Math.min(100, 100 * sent / file.size) + '%';
+        $('.up-txt', row).textContent = sent >= file.size ? 'Обработка…' : fsize(sent) + ' из ' + fsize(file.size);
+      });
+    }
+    const { to } = item.chat;
+    const url = to.channel ? '/api/channels/' + encodeURIComponent(to.channel) + '/messages'
+      : to.group ? '/api/group/messages' : '/api/dm/messages';
+    const body = { ...to, text: item.text, reply: item.reply, clientId: item.id };
+    const response = await api(url, body, 10000, socket.delivery ? 1 : 0);
+    const m = response.message || response;
+    if (!m.id) throw new NetError('Сервер не подтвердил отправку');
+    return m;
+  },
+  online: () => socket.connected || socket.fallback,
+  retrySafe: () => socket.delivery,
+  received: receiveSent,
+  changed: (key) => {
+    refreshPending(key);
+    if (S.me) renderDmList();
+  },
+});
+
+window.addEventListener('pagehide', () => outbox.save());
+document.addEventListener('visibilitychange', () => { if (document.hidden) outbox.save(); });
+
+function receiveSent(c: Conv, raw: Msg) {
+  if (!S.me || raw.sender !== S.me.id) return;
+  const msg = c.to.channel ? normalizeChannelMsg(raw, String(c.to.channel)) : raw;
+  if (msgKey(msg) === c.key) receiveMessage(msg);
+}
+
+function setPreview(key: string, m: Msg) {
+  if ((S.activity.get(key) || 0) > m.id) return;
+  S.activity.set(key, m.id);
+  if (!m.kind) S.previews.set(key, { sender: m.sender, text: msgPreviewText(m).slice(0, 150) });
+  else S.previews.delete(key);
+}
+
+function receiveMessage(m: Msg) {
+  if (!S.me || !Number.isSafeInteger(m?.id)) return;
+  const key = msgKey(m);
+  const own = m.sender === S.me.id;
+  if (own) outbox.acknowledge(m.clientId);
+  const current = convKey() === key;
+  const list = S.msgs.get(key) || [];
+  if (list.some(row => row.id === m.id) || (own && !current && !S.msgs.has(key) && S.activity.get(key) === m.id)) return;
+  setPreview(key, m);
+  typingUsers.get(key)?.delete(m.sender);
+  if (current || S.msgs.has(key)) {
+    if (current && list.length >= visibleHistory) visibleHistory++;
+    list.push(m);
+    if (list.length > 1 && list[list.length - 2].id > m.id) list.sort((a, b) => a.id - b.id);
+    S.msgs.set(key, list);
+    cacheMsgs(key, list);
+  }
+  if (current) {
+    renderTyping();
+    renderMessages({ scroll: own ? 'bottom' : 'auto' });
+  }
+  const visible = current && msgStick && historyVisible();
+  if (!own && !m.kind && !visible) {
+    setUnreadCount(key, unreadCount(key) + 1);
+    if (m.channel && srv?.isInServer()) renderSidebar();
+    const setting = chatUx?.getConvSetting(key);
+    const mentioned = mentionsMe(m.text || '');
+    if ((!current || !historyVisible()) && S.me.status !== 'dnd' && !setting?.muted && setting?.level !== 'none' && (setting?.level !== 'mentions' || mentioned)) {
+      sfx('message');
+      notifyMsg(m);
+    }
+  }
+  renderDmList();
+  renderRail();
+}
+
 function notifyMsg(m: Msg) {
   if (store.get('notify') === '0') return;
   const u = userById(m.sender);
   const who = u ? uname(u) : m.sname || 'Сообщение';
   const g = m.grp ? group(m.grp) : undefined;
   const text = m.text.trim() || (m.file ? '📎 ' + m.file.name : '');
-  const open=()=>{if(g)openGroup(g.id);else {const peer=friend(m.sender);if(peer)openChat(peer);}};
-  const title=g?`${who} — ${gname(g)}`:who, body=text.length>200?text.slice(0,200)+'…':text;
+  const server = m.channel ? srv?.getServers().find(s => s.channels.some(ch => ch.id === m.channel)) : null;
+  const open = () => {
+    if (server && m.channel) void srv?.selectServer(server.id, m.channel);
+    else if (g) void openGroup(g.id);
+    else if (!m.channel) { const peer = friend(m.sender); if (peer) void openChat(peer); }
+  };
+  const title = g ? who + ' · ' + gname(g) : server ? who + ' · ' + server.name : who;
+  const body = store.get('notifyPreview') === '0' ? 'Новое сообщение' : text.length > 200 ? text.slice(0, 200) + '…' : text;
   systemNotify(title,body,open);
   if(!document.hidden)toast(title+': '+body,open);
 }
@@ -4407,6 +4927,10 @@ function onEvent(ev: any) {
     case 'role_updated':
     case 'voice_channel_state':
       srv?.handleWs(ev);
+      if (ev.type === 'role_updated' && S.channelId && String(ev.serverId) === srv?.getActiveServerId()) {
+        tp?.refreshPermissions();
+        renderMessages({ scroll: 'preserve' });
+      }
       break;
     case 'message_edited':
       msgEditPin?.onMessageEdited(ev);
@@ -4429,41 +4953,35 @@ function onEvent(ev: any) {
     case 'verity':
       if (!verityOn()) return;
       return verityEvent(ev);
-    case 'message': {
-      const m: Msg = ev.msg;
-      const key = msgKey(m);
-      S.activity.set(key, Math.max(S.activity.get(key) || 0, m.id));
-      typingUsers.get(key)?.delete(m.sender);
-      renderTyping();
-      if (S.msgs.has(key)) {
-        const list = S.msgs.get(key)!;
-        if (!list.some((x) => x.id === m.id)) list.push(m);
-        cacheMsgs(key, list);
-      }
-      if (convKey() === key) renderMessages({ scroll: 'auto' });
-      if (m.sender !== S.me!.id && !m.kind && (convKey() !== key || !document.hasFocus() || document.hidden)) S.unread.set(key, (S.unread.get(key) || 0) + 1);
-      // как в Discord: молчим про открытую беседу, пока окно в фокусе, и в «Не беспокоить»
-      if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && !(convKey() === key && document.hasFocus() && !document.hidden)) sfx('message');
-      if (m.sender !== S.me!.id && !m.kind && S.me!.status !== 'dnd' && (convKey()!==key || !document.hasFocus() || document.hidden)) notifyMsg(m);
-      renderFriends();
-      break;
-    }
+    case 'message': receiveMessage(ev.msg); break;
     case 'message_deleted': {
-      const key = ev.grp ? 'g' + ev.grp : 'u' + (ev.sender === S.me!.id ? ev.peer : ev.sender);
+      rememberChange(ev.id, null);
+      updateBookmark(ev.id, false);
+      const key = ev.channel ? 'c' + ev.channel : ev.grp ? 'g' + ev.grp : 'u' + (ev.sender === S.me!.id ? ev.peer : ev.sender);
       const list = S.msgs.get(key);
       if (list) {
         const i = list.findIndex((m) => m.id === ev.id);
-        if (i >= 0) { list.splice(i, 1); cacheMsgs(key, list); }
+        if (i >= 0) list.splice(i, 1);
+        for (const row of list) {
+          if (row.reply?.id === ev.id) row.reply = { id: ev.id, deleted: true, text: 'Сообщение удалено' };
+        }
+        cacheMsgs(key, list);
       }
       const pins = S.pins.get(key);
       if (pins) {
         const pi = pins.findIndex((m) => m.id === ev.id);
         if (pi >= 0) { pins.splice(pi, 1); if (convKey() === key) renderPinBar(); }
       }
+      if (S.activity.get(key) === ev.id) {
+        S.activity.delete(key);
+        S.previews.delete(key);
+        void loadConversations();
+      }
       if (convKey() === key) renderMessages({ scroll: 'preserve' });
       break;
     }
     case 'message_pin': {
+      rememberChange(ev.id, { pinned_at: ev.pinned_at || null, pinned_by: ev.pinned_by || null });
       const key = ev.grp ? 'g' + ev.grp : 'u' + (ev.sender === S.me!.id ? ev.peer : ev.sender);
       const list = S.msgs.get(key);
       if (list) {
@@ -4486,35 +5004,36 @@ function onEvent(ev: any) {
       }
       break;
     }
-    case 'friends': loadFriends(); loadConversations(); break;
+    case 'friends': void loadFriends().catch(() => {}); void loadConversations(); break;
     case 'groups': loadGroups().catch(() => {}); loadConversations(); break;
     case 'presence': {
-      mergeUser({ id: ev.userId, online: ev.online, status: ev.status } as User);
-      renderFriends();
+      if (mergeUser({ id: ev.userId, online: ev.online, status: ev.status, ...(!ev.online && { game: null }) })) renderFriends();
       break;
     }
     // кто-то запустил или закрыл игру (в том числе мы сами)
     case 'game': {
       if (ev.userId === S.me!.id) S.me!.game = ev.game;
-      mergeUser({ id: ev.userId, game: ev.game } as User);
-      renderFriends();
+      if (mergeUser({ id: ev.userId, game: ev.game })) renderFriends();
       if (C.state !== 'idle') renderPeople();
       if (ev.userId === S.me!.id) renderUserbar();
       break;
     }
     // кто-то из друзей или участников групп поменял профиль
-    case 'user':
-      mergeUser(ev.user);
-      renderFriends();
-      renderMessages({ scroll: 'preserve' });
-      renderProfile();
+    case 'user': {
+      const contact = mergeUser(ev.user);
+      if (contact) renderFriends();
+      if (contact || srv?.getActiveServer()?.members?.some(m => m.id === ev.user.id)) {
+        renderMessages({ scroll: 'preserve' });
+      }
       if (C.state !== 'idle') renderPeople();
       break;
+    }
     // свой профиль или статус поменяли (в том числе на другом устройстве)
     case 'me':
       if (ev.user.voiceMuted && !S.me?.voiceMuted) {
         C.selfMute = true;
-        C.room?.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        callExtras?.releasePtt(true);
+        void callExtras?.syncMicForMode();
         toast('Администратор отключил ваш микрофон');
       } else if (S.me?.voiceMuted && !ev.user.voiceMuted) {
         C.selfMute = true;
@@ -4629,7 +5148,16 @@ const C = {
   height: Number(store.get('callH')) || 0, // высота панели звонка, перетаскивается (0 — как по умолчанию)
 };
 
-type Carry = { mic: boolean; tracks: { track: MediaStreamTrack; source: Track.Source }[] };
+type Carry = { tracks: { track: MediaStreamTrack; source: LiveTrack.Source }[] };
+// These constants are only used for a live room. Keep the WebRTC SDK out
+// of the login and chat bundle and load it alongside the first call token.
+let Track: typeof import('livekit-client').Track;
+let AudioPresets: typeof import('livekit-client').AudioPresets;
+let reconnectingTracks: Carry | null = null;
+function releaseCarriedTracks(carry: Carry | null) {
+  for (const t of carry?.tracks || []) t.track.stop();
+  if (reconnectingTracks === carry) reconnectingTracks = null;
+}
 
 setSfxOutput(C.outId);
 
@@ -4639,15 +5167,22 @@ const callName = () => C.channelId ? (C.channelName || 'Голосовой ка�
 const ringing = () => !!C.incoming || !!C.incomingG;
 
 function syncVoiceChannelState(join = false) {
-  if (!C.channelId || C.state === 'idle') return;
+  if (!C.channelId || C.state === 'idle' || C.room?.state !== 'connected') return;
   wsSend({
     type: join ? 'voice_join' : 'voice_state',
     channelId: C.channelId,
-    muted: C.selfMute || C.deaf || !!S.me?.voiceMuted,
+    muted: C.selfMute || C.deaf || !!S.me?.voiceMuted || (callExtras?.getVoiceMode() === 'ptt' && !callExtras.isPttActive()),
     deafened: C.deaf,
     video: callExtras?.isCameraEnabled() ?? false,
     screen: C.room?.localParticipant.isScreenShareEnabled ?? false,
   });
+}
+
+function resumeCallPresence() {
+  if (C.state === 'idle' || C.room?.state !== 'connected') return;
+  if (C.channelId) syncVoiceChannelState(true);
+  else if (C.gid) wsSend({ type: 'gcall_join', group: C.gid, ring: false });
+  else if (C.peer) wsSend({ type: 'dcall_join', peer: C.peer.id });
 }
 
 function setRelay(on: boolean) {
@@ -4668,11 +5203,8 @@ async function setMute(mute: boolean) {
   // включили микрофон при отключённом звуке — звук тоже возвращается, играет его сигнал
   if (!mute && C.deaf) setDeaf(false);
   else sfx(mute ? 'mute' : 'unmute');
-  try {
-    await C.room?.localParticipant.setMicrophoneEnabled(!mute);
-  } catch {
-    toast('Нет доступа к микрофону');
-  }
+  if (mute) callExtras?.releasePtt(true);
+  await callExtras?.syncMicForMode();
   syncVoiceChannelState();
   renderCall();
 }
@@ -4684,7 +5216,8 @@ function setDeaf(deaf: boolean) {
   if (deaf) stopSounds();
   callW.deafen(deaf);
   applyVolumes();
-  C.room?.localParticipant.setMicrophoneEnabled(!deaf && !C.selfMute && !S.me?.voiceMuted).then(renderCall, () => {});
+  if (deaf) callExtras?.releasePtt(true);
+  void callExtras?.syncMicForMode();
   syncVoiceChannelState();
   renderCall();
 }
@@ -4692,6 +5225,7 @@ function setDeaf(deaf: boolean) {
 // Какой адаптер повезёт трафик к серверу; если это туннель VPN — сразу звоним через TCP
 const VPN_RE = /\b(tun|tap)\b|wintun|wireguard|xray|v2ray|happ|clash|mihomo|sing-?box|hiddify|nekobox|outline|amnezia|openvpn|vpn|tunnel/i;
 async function detectVpn(serverUrl: string): Promise<string | null> {
+  if (localPreview) return null;
   const invoke = (window as any).__TAURI_INTERNALS__?.invoke;
   if (!invoke) return null;
   const host = new URL(serverUrl).hostname;
@@ -4699,7 +5233,10 @@ async function detectVpn(serverUrl: string): Promise<string | null> {
   const ip = m ? m.slice(1).join('.') : /^[\d.]+$/.test(host) ? host : null;
   if (!ip) return null;
   try {
-    const adapter: string | null = await invoke('route_adapter', { ip });
+    const adapter: string | null = await Promise.race([
+      invoke('route_adapter', { ip }),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 650)),
+    ]);
     return adapter && VPN_RE.test(adapter) ? adapter.split(' | ')[0] : null;
   } catch {
     return null;
@@ -4738,40 +5275,62 @@ async function reconnect(toRelay: boolean) {
     toast('Связь нестабильна (VPN?) — перехожу в TCP-режим');
   }
   setNet(toRelay ? 'переподключаюсь в TCP-режиме…' : 'переподключаюсь…');
+  const gen = C.gen;
   const old = C.room;
   C.room = null;
+  stopPendingCapture(old);
   const lp = old.localParticipant;
-  const carry: Carry = { mic: lp.isMicrophoneEnabled, tracks: [] };
-  for (const pub of lp.trackPublications.values())
-    if ((pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio) && pub.track)
+  const carry: Carry = { tracks: [] };
+  reconnectingTracks = carry;
+  callExtras?.releasePtt(true);
+  for (const pub of lp.trackPublications.values()) {
+    if (!pub.track) continue;
+    if (pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio || pub.source === Track.Source.Camera) {
       carry.tracks.push({ track: pub.track.mediaStreamTrack, source: pub.source });
-  lp.getTrackPublication(Track.Source.Microphone)?.track?.stop();
-  await old.disconnect(false).catch(() => {});
-  clearCallAudio();
-  // плитки со старыми треками убираем; YouTube не трогаем — плеер продолжит играть
-  document.querySelectorAll('#stage .tile:not(.yt)').forEach((t) => t.remove());
+    } else pub.track.stop();
+  }
   try {
+    await old.disconnect(false);
+    if (gen !== C.gen) return;
+    clearCallAudio();
+    document.querySelectorAll('#stage .tile:not(.yt)').forEach(t => t.remove());
     await joinRoom(carry);
+    if (gen === C.gen) {
+      reconnectingTracks = null;
+      setNet('');
+    }
   } catch (err) {
-    toast('Не удалось переподключиться: ' + (err as Error).message);
+    if (gen !== C.gen) return;
+    toast('Не удалось переподключиться. ' + (err as Error).message);
     hangup(true);
   } finally {
-    C.switching = false;
+    if (gen === C.gen) C.switching = false;
+    else releaseCarriedTracks(carry);
   }
 }
 
 // mode: 'auto' — по ситуации (VPN/обрывы -> TURN/TLS), 'all' — все пути (UDP, TCP 7881, TURN), запасной вариант
 // Подключение к комнате звонка: с другом (C.peer) или в группе (C.gid)
-async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<Room> {
+async function joinRoom(carry?: Carry, mode: 'auto' | 'all' | 'relay' = 'auto'): Promise<Room> {
   if(!window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia)throw new Error('Звонки требуют Chromium и HTTPS. На Linux используйте AppImage Startrack или Chrome/Firefox.');
   const gen = C.gen;
   const peer = C.peer;
   const tokenBody = C.channelId ? { channel: C.channelId } : C.gid ? { group: C.gid } : { peer: peer!.id };
-  const { url, token } = await api('/api/call/token', tokenBody, 7000, 2);
+  const [{ url, token }, sdk] = await Promise.all([
+    api('/api/call/token', tokenBody, 7000, 2),
+    import('livekit-client'),
+  ]);
   if (gen !== C.gen) throw new Error('звонок отменён');
+  const { Room, RoomEvent, DisconnectReason } = sdk;
+  ({ Track, AudioPresets } = sdk);
   // VPN смотрим по адресу медиасервера: туда идут звук и видео
-  if (!carry && mode === 'auto') { C.vpn = await detectVpn(url); C.rejoins = 0; }
-  const relay = mode === 'auto' && !C.relayBroken && (C.relay || C.relayAuto || !!C.vpn);
+  if (!carry && mode === 'auto' && !C.relayAuto) {
+    const vpn = await detectVpn(url);
+    if (gen !== C.gen) throw new Error('Звонок отменён');
+    C.vpn = vpn;
+    C.rejoins = 0;
+  }
+  const relay = mode === 'relay' || (mode === 'auto' && !C.relayBroken && (C.relay || C.relayAuto || !!C.vpn));
   const room = new Room({
     adaptiveStream: true,
     dynacast: true,
@@ -4788,7 +5347,7 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
   let reconnTimer = 0;
   let reconnCount = 0;
   let joined = false; // до успешного connect обрывы обрабатывает catch ниже, а не события
-  const mine = () => C.room === room && joined;
+  const mine = () => gen === C.gen && C.room === room && joined;
   room
     .on(RoomEvent.TrackSubscribed, (_track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
       if (C.room !== room) return;
@@ -4802,15 +5361,20 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
       syncAudio(room); renderStage();
     })
     // демонстрацию закрыли: публикация исчезает уже после TrackUnsubscribed — без этого плитка оставалась чёрной
-    .on(RoomEvent.TrackUnpublished, () => { syncAudio(room); renderStage(); })
-    .on(RoomEvent.TrackPublished, renderStage)
-    .on(RoomEvent.Reconnected, () => syncAudio(room))
-    .on(RoomEvent.AudioPlaybackStatusChanged,()=>{if(!room.canPlaybackAudio)toast('Нажмите, чтобы включить звук звонка',()=>{void room.startAudio();});})
-    .on(RoomEvent.LocalTrackPublished, renderStage)
+    .on(RoomEvent.TrackUnpublished, () => { if (mine()) { syncAudio(room); renderStage(); } })
+    .on(RoomEvent.TrackPublished, () => { if (mine()) renderStage(); })
+    .on(RoomEvent.AudioPlaybackStatusChanged, () => {
+      if (C.room === room && !room.canPlaybackAudio) toast('Нажмите, чтобы включить звук звонка', () => {
+        if (mine()) void room.startAudio().catch(() => {});
+      });
+    })
+    .on(RoomEvent.LocalTrackPublished, () => { if (mine()) { renderStage(); syncVoiceChannelState(); } })
     .on(RoomEvent.LocalTrackUnpublished, (pub: LocalTrackPublication) => {
       pub.track?.detach().forEach((e) => e.remove());
+      if (!mine()) return;
+      syncVoiceChannelState();
       for (const key of streamViewers) if (key.startsWith(pub.trackSid + ':')) streamViewers.delete(key);
-      if (mine() && pub.source === Track.Source.ScreenShare) sfx('streamEnd');
+      if (pub.source === Track.Source.ScreenShare) sfx('streamEnd');
       renderStage();
     })
     .on(RoomEvent.TrackMuted, renderPeople)
@@ -4838,18 +5402,28 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
     })
     .on(RoomEvent.Reconnecting, () => {
       if (!mine()) return;
-      setNet('связь прервалась, восстанавливаю…');
+      callExtras?.releasePtt(true);
+      setNet('Восстанавливаем связь…');
       if (relay || C.relayBroken) return;
       // UDP через VPN часто «моргает»: если сам не восстановился за 4 с или рвётся повторно — в TCP
       if (++reconnCount >= 2) return reconnect(true);
       reconnTimer = window.setTimeout(() => mine() && reconnect(true), 4000);
     })
-    .on(RoomEvent.Reconnected, () => { clearTimeout(reconnTimer); if (mine()) setNet(''); })
-    .on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
+    .on(RoomEvent.Reconnected, () => {
+      clearTimeout(reconnTimer);
+      if (!mine()) return;
+      setNet('');
+      syncAudio(room);
+      void callExtras?.syncMicForMode();
+      resumeCallPresence();
+      renderCall();
+    })
+    .on(RoomEvent.Disconnected, (reason?: import('livekit-client').DisconnectReason) => {
       clearTimeout(reconnTimer);
       if (!mine()) return;
       // нас убрали из группы — сервер выкинул из комнаты
-      if (C.gid && reason === DisconnectReason.PARTICIPANT_REMOVED) return hangup(false);
+      if (reason === DisconnectReason.PARTICIPANT_REMOVED || reason === DisconnectReason.DUPLICATE_IDENTITY
+        || reason === DisconnectReason.ROOM_DELETED) return hangup(false);
       if (++C.rejoins > 3) { toast('Связь потеряна'); return hangup(true); }
       reconnect(true);
     });
@@ -4857,72 +5431,96 @@ async function joinRoom(carry?: Carry, mode: 'auto' | 'all' = 'auto'): Promise<R
     await room.connect(url, token, {
       rtcConfig: relay ? { iceTransportPolicy: 'relay' } : undefined,
       websocketTimeout: 6000,
-      maxRetries: 3,
+      peerConnectionTimeout: 8000,
+      maxRetries: 1,
     });
     if (gen !== C.gen || C.room !== room) { room.disconnect(); throw new Error('звонок отменён'); }
     joined = true;
   } catch (err) {
     if (gen !== C.gen || C.room !== room) { room.disconnect(); throw err; }
     C.room = null;
-    await room.disconnect(false).catch(() => {});
-    // Не подключились: TURN/TLS -> пробуем все пути; UDP -> пробуем TURN/TLS
+    await room.disconnect().catch(() => {});
+    if (gen !== C.gen || C.room) throw err;
+    // Try each route once. Do not loop back to a route that just failed.
+    if (mode !== 'auto') throw err;
     if (relay) { C.relayBroken = true; return joinRoom(carry, 'all'); }
-    if (mode === 'all' || C.relayAuto) throw err;
+    if (C.relayBroken || C.relayAuto) throw err;
     C.relayAuto = true;
-    return joinRoom(carry);
+    return joinRoom(carry, 'relay');
   }
   if (room.remoteParticipants.size > 0) { C.state = 'incall'; setNet(''); }
   if (peer) wsSend({ type: 'dcall_join', peer: peer.id });
   if (!carry && C.state === 'incall') sfx('connect');
-  for (const t of carry?.tracks || [])
-    if (t.track.readyState === 'live')
-      await room.localParticipant.publishTrack(t.track, { source: t.source, ...screenPublishOpts() }).catch(() => {});
-  try {
-    await room.localParticipant.setMicrophoneEnabled(!S.me?.voiceMuted && (carry ? carry.mic : !C.selfMute && !C.deaf));
-  } catch(err) {
-    const name=(err as Error).name;
-    if(C.micId && ['NotFoundError','OverconstrainedError'].includes(name)){
-      C.micId='';store.set('micId','');
-      try{await room.localParticipant.setMicrophoneEnabled(true,{deviceId:'default'});}catch{toast('Микрофон не найден. Проверьте устройства в настройках звука.');}
-    }else toast(name==='NotAllowedError'?'Разрешите микрофон в настройках сайта или системы.':'Не удалось включить микрофон: '+(err as Error).message);
+  for (const { track, source } of carry?.tracks || []) {
+    if (!mine()) throw new Error('Звонок отменён');
+    if (track.readyState !== 'live') continue;
+    try {
+      await room.localParticipant.publishTrack(track, source === Track.Source.Camera ? { source } : { source, ...screenPublishOpts() });
+    } catch {
+      track.stop();
+      if (mine()) toast(source === Track.Source.Camera ? 'Включите камеру ещё раз.' : 'Запустите демонстрацию ещё раз.');
+    }
   }
-  await callExtras?.syncMicForMode().catch(() => {});
+  if (gen !== C.gen || C.room !== room) throw new Error('Звонок отменён');
+  await callExtras?.syncMicForMode();
+  if (gen !== C.gen || C.room !== room) throw new Error('Звонок отменён');
   if (C.channelId) syncVoiceChannelState(true);
   renderCall();
   return room;
 }
 
-async function startVoiceChannelCall(_server: Server, channel: ServerChannel) {
-  if (C.channelId === channel.id && C.state !== 'idle') return;
+async function showVoiceChannel(server: Server, id: string) {
+  if (srv?.getActiveServer()?.id !== server.id) await srv?.selectServer(server.id);
+  if (C.channelId !== id || srv?.getActiveServer()?.id !== server.id) return;
+  if (!conv()) {
+    $('#topbar').innerHTML = BACK + `<div class="tb-title">${ic('volume')}<b>${esc(C.channelName)}</b></div>`;
+  }
+  mpane(true);
+  syncCallBox();
+}
+
+async function startVoiceChannelCall(server: Server, channel: ServerChannel) {
+  if (C.channelId === channel.id && C.state !== 'idle') return showVoiceChannel(server, channel.id);
   if (C.state !== 'idle') hangup(true);
   C.channelId = channel.id;
+  const gen = C.gen;
   C.channelName = channel.name;
   C.gid = 0;
   C.peer = null;
   setCallState('incall');
+  void showVoiceChannel(server, channel.id);
   try {
     await joinRoom();
   } catch (err) {
-    toast('Не удалось подключиться к голосовому каналу: ' + (err as Error).message);
+    if (C.gen !== gen) return;
+    toast('Не удалось подключиться к голосовому каналу. ' + (err as Error).message);
     hangup(false);
   }
 }
 
+function checkSignaling() {
+  if (socket.connected) return true;
+  toast(socket.status === 'offline' ? 'Для звонка подключитесь к сети.'
+    : socket.status === 'connecting' && !socket.fallback ? 'Идёт подключение. Попробуйте позвонить через несколько секунд.'
+    : 'Для вызова нужно восстановить соединение. Нажмите «Повторить».');
+  return false;
+}
+
 async function startCall(peer: User) {
-  if (C.room || C.state !== 'idle') return toast('Ты уже в звонке');
+  if (!checkSignaling()) return;
+  if (C.room || C.state !== 'idle') return toast('Вы уже в звонке');
   C.peer = peer;
   C.gid = 0;
   setCallState('calling');
   const gen = C.gen;
   try {
-    const status = await api('/api/call/status?peer=' + peer.id);
-    if (C.gen !== gen || C.peer?.id !== peer.id) return;
-    const resume = status.users.some((id: number) => id !== S.me!.id);
+    const resume = directCalls.get(peer.id)?.includes(peer.id) ?? false;
     if (resume) setCallState('incall');
     const room = await joinRoom();
     if (C.gen !== gen || C.peer?.id !== peer.id) return;
-    if (!resume && !room.remoteParticipants.size) {
-      wsSend({ type: 'call_invite', to: peer.id });
+    if (!room.remoteParticipants.size) {
+      if (resume) setCallState('calling');
+      if (!wsSend({ type: 'call_invite', to: peer.id })) throw new Error('Связь потеряна. Повторите звонок после подключения.');
       C.ringTimer = window.setTimeout(() => { if (C.state === 'calling') { toast('Нет ответа'); hangup(true); } }, 30000);
     }
   } catch (err) {
@@ -4934,15 +5532,21 @@ async function startCall(peer: User) {
 
 // Звонок в группе: первый вошедший (ring) звонит остальным, кто жмёт позже — просто присоединяется
 async function startGroupCall(gid: number, ring: boolean) {
-  if (C.state !== 'idle') return C.gid === gid || toast('Ты уже в звонке');
+  if (C.state !== 'idle') return C.gid === gid || toast('Вы уже в звонке');
+  if (!checkSignaling()) return;
+  const gen = C.gen;
   if (C.incomingG === gid) closeIncoming();
   C.gid = gid;
   C.peer = null;
   setCallState('incall');
   try {
-    await joinRoom();
-    if (C.gid === gid) wsSend({ type: 'gcall_join', group: gid, ring });
+    const room = await joinRoom();
+    if (C.gen !== gen || C.gid !== gid) return;
+    if (!wsSend({ type: 'gcall_join', group: gid, ring }) && !room.remoteParticipants.size) {
+      throw new Error('Связь потеряна. Повторите звонок после подключения.');
+    }
   } catch (err) {
+    if (C.gen !== gen) return;
     toast('Не удалось подключиться к звонку: ' + (err as Error).message);
     hangup(false);
   }
@@ -4950,7 +5554,7 @@ async function startGroupCall(gid: number, ring: boolean) {
 
 function onGroupRing(gid: number, from: User) {
   const g = group(gid);
-  if (!g) return;
+  if (!g || chatUx?.getConvSetting('g' + gid).muted) return;
   if (C.state !== 'idle' || ringing()) return toast(`${uname(userById(from.id) ?? from)} начал(а) звонок в «${gname(g)}»`);
   C.incomingG = gid;
   $('#modal').innerHTML = `
@@ -4975,8 +5579,10 @@ function onGroupRing(gid: number, from: User) {
 
 function onIncoming(from: User) {
   if (C.room || C.state !== 'idle') return wsSend({ type: 'call_decline', to: from.id });
-  if (C.incomingG) closeIncoming(); // личный звонок важнее звонка в группе
+  if (C.incoming && C.incoming.id !== from.id) return wsSend({ type: 'call_decline', to: from.id });
+  if (ringing()) closeIncoming();
   C.incoming = from;
+  C.inTimer = window.setTimeout(() => { if (C.incoming?.id === from.id) closeIncoming(); }, 35000);
   $('#modal').innerHTML = `
     <div class="incoming">
       <div class="in-av">${avatar(userById(from.id) ?? from, 80)}</div>
@@ -4994,10 +5600,12 @@ function onIncoming(from: User) {
     C.gid = 0;
     setCallState('incall');
     openChat(C.peer);
+    const gen = C.gen;
     try {
       await joinRoom();
-      wsSend({ type: 'call_accept', to: from.id });
+      if (C.gen === gen) wsSend({ type: 'call_accept', to: from.id });
     } catch (err) {
+      if (C.gen !== gen) return;
       toast('Не удалось подключиться: ' + (err as Error).message);
       hangup(true);
     }
@@ -5055,8 +5663,17 @@ function setCallState(s: typeof C.state) {
 }
 
 function hangup(notify: boolean) {
+  const voiceOnly = !!C.channelId && srv?.isInServer() && !conv();
   if (C.state !== 'idle') sfx('disconnect');
   C.gen++;
+  releaseCarriedTracks(reconnectingTracks);
+  C.switching = C.relayAuto = C.relayBroken = C.tcp = false;
+  C.vpn = null;
+  C.rejoins = 0;
+  callExtras?.closePttPopover();
+  callExtras?.closeCameraMenu();
+  callExtras?.closeStatsPopover();
+  callExtras?.releasePtt(true);
   clearTimeout(C.ringTimer);
   C.net = '';
   if (notify && C.peer && C.state !== 'idle') wsSend({ type: 'call_end', to: C.peer.id });
@@ -5065,6 +5682,7 @@ function hangup(notify: boolean) {
   if (C.channelId) wsSend({ type: 'voice_leave', channelId: C.channelId });
   const room = C.room;
   C.room = null;
+  if (room) stopPendingCapture(room);
   C.peer = null;
   C.gid = 0;
   C.channelId = '';
@@ -5081,6 +5699,10 @@ function hangup(notify: boolean) {
   room?.disconnect();
   clearCallAudio();
   renderCall();
+  if (voiceOnly) {
+    $('#topbar').innerHTML = BACK + '<div class="tb-title">Каналы</div>';
+    if (narrow.matches) mpane(false);
+  }
 }
 
 let adminScreenPending = false;
@@ -5100,12 +5722,19 @@ async function adminScreenRequest(ev: { room: string; expires: number; mode?: st
   } finally { adminScreenPending = false; }
 }
 
+const pendingScreen = new WeakSet<Room>();
 async function toggleScreen() {
-  const lp = C.room!.localParticipant;
-  if (lp.isScreenShareEnabled) return lp.setScreenShareEnabled(false).then(renderCall);
+  const room = C.room;
+  if (!room || pendingScreen.has(room)) return;
+  const lp = room.localParticipant;
+  const current = () => C.room === room && room.state === 'connected';
   const q = QUALITY[C.quality];
+  const stopping = lp.isScreenShareEnabled;
+  pendingScreen.add(room);
   try {
-    await lp.setScreenShareEnabled(true, {
+    if (stopping) return await lp.setScreenShareEnabled(false);
+    if (!current()) return;
+    const tracks = await lp.createScreenTracks({
       audio: true, // звук системы / вкладки
       systemAudio: 'include',
       selfBrowserSurface: 'exclude',
@@ -5116,12 +5745,19 @@ async function toggleScreen() {
       // (нулевое resolution LiveKit считает «без ограничения» и не подставляет свои ideal-размеры)
       resolution: { width: 0, height: 0 },
       video: { width: { max: q.w }, height: { max: q.h }, frameRate: { ideal: screenCaps().fps, max: screenCaps().fps } } as any,
-    }, screenPublishOpts());
-    if (lp.isScreenShareEnabled) sfx('streamStart');
+    });
+    if (await publishCapture(room, tracks, current, screenPublishOpts())) sfx('streamStart');
   } catch (err) {
-    if ((err as Error).name !== 'NotAllowedError') toast('Демонстрация не запустилась: ' + (err as Error).message);
+    if (C.room !== room || ['NotAllowedError', 'AbortError'].includes((err as Error).name)) return;
+    if (stopping) {
+      // Even if signalling is down, stop sending the local screen and its audio.
+      for (const src of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) lp.getTrackPublication(src)?.track?.stop();
+    }
+    toast(stopping ? 'Захват остановлен. Проверьте подключение к звонку.' : 'Демонстрация не запустилась: ' + (err as Error).message);
+  } finally {
+    pendingScreen.delete(room);
+    if (C.room === room) renderCall();
   }
-  renderCall();
 }
 
 // Регулятор задержки демонстрации. Когда канал не тянет, пакеты копятся в очереди (особенно по TCP)
@@ -5158,9 +5794,11 @@ function syncCallBox() {
   if (!box) return;
   const inVoiceServer = !!C.channelId && !!srv?.getActiveServer()?.channels.some((ch) => ch.id === C.channelId);
   box.hidden = C.state === 'idle' || !callKey() || (!inVoiceServer && convKey() !== callKey());
-  box.classList.toggle('full', C.full);
-  box.style.height = C.full || !C.height ? '' : C.height + 'px';
-  document.querySelector('.main')?.classList.toggle('callfull', C.full && !box.hidden);
+  const full = C.full || (inVoiceServer && !conv());
+  box.classList.toggle('full', full);
+  box.classList.toggle('voice-only', inVoiceServer && !conv());
+  box.style.height = full || !C.height ? '' : C.height + 'px';
+  document.querySelector('.main')?.classList.toggle('callfull', full && !box.hidden);
 }
 
 function renderCall() {
@@ -5183,35 +5821,55 @@ function renderCall() {
   const lp = C.room?.localParticipant;
   const muted = C.selfMute || C.deaf || !!S.me?.voiceMuted;
   const scr = lp?.isScreenShareEnabled ?? false;
-  $('#calltop').innerHTML = `
-    <span class="cst">${C.state === 'calling' ? 'Вызов…' : 'Голосовой звонок'}</span>
-    ${C.relay || C.relayAuto || C.vpn ? `<span class="tag" title="${C.vpn ? 'VPN: ' + esc(C.vpn) : 'Нестабильный UDP'}">TCP-режим</span>` : ''}
-    <span id="netst">${esc(C.net)}</span>`;
-  if (C.state === 'incall' && C.room && !C.room.remoteParticipants.size && !C.net)
-    $('#netst').textContent = 'Вы одни в звонке · другие могут присоединиться';
+  if (openMenu && box.contains(openMenu.trigger)) closeMenu();
   const fs = !!document.fullscreenElement;
+  const connected = C.room?.state === 'connected';
+  const supportsScreen = !!navigator.mediaDevices?.getDisplayMedia;
   const camOn = callExtras?.isCameraEnabled() ?? false;
   const pttOn = callExtras?.getVoiceMode() === 'ptt';
-  $('#cctl').innerHTML = `
-    <button class="cbtn side" data-act="callfull" title="${C.full ? 'Показать чат' : 'Скрыть чат'}">${ic(C.full ? 'chevronUp' : 'chevronDown', 24)}</button>
-    <div class="cgroup">
-      <button class="cbtn ${muted ? 'off' : ''}" data-act="mic" title="${muted ? 'Включить микрофон' : 'Выключить микрофон'}">${ic(muted ? 'micOff' : 'mic')}</button>
-      <button class="cbtn ${C.deaf ? 'off' : ''}" data-act="deaf" title="${C.deaf ? 'Включить звук' : 'Отключить звук'}">${ic(C.deaf ? 'headsetOff' : 'headset')}</button>
-      <button class="cbtn ${pttOn ? 'on' : ''}" data-act="ptt" title="${pttOn ? `Push-to-Talk (${callExtras?.formatKeyCode(callExtras.getPttKey()) || 'V'})` : 'Режим ввода (VAD / Push-to-Talk)'}">${ic('ptt')}</button>
-    </div>
-    <div class="cgroup">
-      <button class="cbtn ${camOn ? 'on' : ''}" id="cam-btn" data-act="cam" title="${camOn ? 'Выключить камеру (ПКМ — выбор камеры)' : 'Включить камеру (ПКМ — выбор камеры)'}">${ic(camOn ? 'camera' : 'cameraOff')}</button>
-      <button class="cbtn ${scr ? 'on' : ''}" data-act="screen" title="${scr ? 'Остановить демонстрацию' : 'Демонстрация экрана'}">${ic('screen')}</button>
-      <button class="cbtn ${document.querySelector('.sb-pop') ? 'sel' : ''}" data-act="sb" title="Звуковая панель">${ic('soundboard')}</button>
-      <button class="cbtn ${callW.on() ? 'on' : ''}" data-act="yt" title="${callW.on() ? 'Смотрим и слушаем вместе — открыть' : 'Смотреть и слушать вместе: YouTube, Spotify, музыка'}">${ic('music')}</button>
-      <button class="cbtn" data-act="cstats" title="Статистика соединения">${ic('signal')}</button>
-      <button class="cbtn" data-act="settings" data-tab="voice" title="Настройки голоса и демонстрации">${ic('gear')}</button>
-    </div>
-    <button class="cbtn hang" data-act="hangup" title="Выйти из звонка">${ic('hangup', 26)}</button>
-    <div class="cside">
-      <button class="cbtn side" data-act="strip" title="${C.strip ? 'Скрыть участников' : 'Показать участников'}" ${C.focus ? '' : 'hidden'}>${ic(C.strip ? 'chevronDown' : 'chevronUp', 18)}${ic('friends', 18)}</button>
-      <button class="cbtn side" data-act="callfs" title="${fs ? 'Выйти из полноэкранного режима' : 'Во весь экран'}">${ic(fs ? 'fsExit' : 'fs', 24)}</button>
+  const ctl = (action: string, icon: keyof typeof ICON, label: string, cls = '', attrs = '') =>
+    `<button class="cbtn ${cls}" data-act="${action}" title="${esc(label)}" aria-label="${esc(label)}" ${attrs}>${ic(icon)}<span>${esc(label)}</span></button>`;
+  const alone = C.state === 'incall' && connected && !C.room?.remoteParticipants.size;
+  const status = C.state === 'calling' ? 'Вызов…' : connected ? 'Голосовой звонок' : 'Подключение…';
+  $('#calltop').innerHTML = `
+    <span class="cst ${connected ? 'connected' : ''}">${status}</span>
+    ${C.tcp ? '<span class="tag">TCP</span>' : ''}
+    <span id="netst" role="status">${esc(C.net || (alone ? 'Вы пока одни' : ''))}</span>
+    <div class="call-view">
+      ${ctl('strip', 'friends', C.strip ? 'Скрыть участников' : 'Показать участников', C.strip ? 'selected' : '', C.focus ? '' : 'hidden')}
+      ${fs ? '' : ctl('callfull', C.full ? 'chat' : 'chevronDown', C.full ? 'Показать чат' : 'Скрыть чат')}
+      ${document.fullscreenEnabled ? ctl('callfs', fs ? 'fsExit' : 'fs', fs ? 'Выйти из полноэкранного режима' : 'Во весь экран') : ''}
     </div>`;
+  $('#cctl').innerHTML = `
+    <div class="cgroup">
+      ${ctl('mic', muted ? 'micOff' : 'mic', muted ? 'Включить микрофон' : 'Выключить микрофон', muted ? 'off' : '', 'aria-pressed="' + muted + '"')}
+      ${pttOn ? ctl('talk', 'mic', 'Удерживайте, чтобы говорить', callExtras?.isPttActive() ? 'on' : '', 'id="talk-btn"' + (muted || !connected ? ' disabled' : '')) : ''}
+      ${ctl('deaf', C.deaf ? 'headsetOff' : 'headset', C.deaf ? 'Включить звук' : 'Отключить звук', C.deaf ? 'off' : '')}
+      ${ctl('cam', camOn ? 'camera' : 'cameraOff', camOn ? 'Выключить камеру' : 'Включить камеру', camOn ? 'on' : '', 'id="cam-btn"' + (!connected ? ' disabled' : ''))}
+      ${supportsScreen ? ctl('screen', 'screen', scr ? 'Остановить демонстрацию' : 'Демонстрация экрана', scr ? 'on' : '', !connected ? 'disabled' : '') : ''}
+    </div>
+    <div id="call-options" class="cgroup">
+      ${ctl('ptt', 'keyboard', 'Режим микрофона', pttOn ? 'selected' : '')}
+      ${ctl('cammenu', 'camera', 'Выбрать камеру', 'call-option-camera')}
+      ${ctl('sb', 'soundboard', 'Звуковая панель')}
+      ${ctl('yt', 'music', 'Смотреть вместе', callW.on() ? 'on' : '')}
+      ${ctl('cstats', 'signal', 'Качество соединения')}
+      ${ctl('settings', 'gear', 'Голос и видео', '', 'data-tab="voice"')}
+    </div>
+    ${ctl('call-more', 'more', 'Ещё действия', '', 'aria-expanded="false" aria-controls="call-options"')}
+    ${ctl('hangup', 'hangup', 'Выйти из звонка', 'hang')}`;
+  const talk = document.getElementById('talk-btn');
+  if (talk) {
+    talk.onpointerdown = event => {
+      if (event.button !== 0) return;
+      talk.setPointerCapture(event.pointerId);
+      callExtras?.engagePtt();
+    };
+    talk.onlostpointercapture = () => callExtras?.releasePtt(true);
+    talk.onkeydown = e => { if (e.key === ' ') { e.preventDefault(); callExtras?.engagePtt(); } };
+    talk.onkeyup = e => { if (e.key === ' ') callExtras?.releasePtt(true); };
+    talk.onblur = () => callExtras?.releasePtt(true);
+  }
   const camBtn = document.getElementById('cam-btn');
   if (camBtn) {
     camBtn.oncontextmenu = (e) => {
@@ -5227,7 +5885,11 @@ function buildCall(box: HTMLElement) {
   box.innerHTML = `<div class="call-top" id="calltop"></div><div id="stage"></div><div class="controls" id="cctl"></div>
     <div class="call-grip" title="Потяните, чтобы изменить высоту"></div>`;
   const stage = $('#stage');
-  new ResizeObserver(layoutStage).observe(stage);
+  new ResizeObserver(() => {
+    if (!stage.isConnected) return;
+    box.classList.toggle('compact-controls', stage.clientWidth < 650);
+    layoutStage();
+  }).observe(stage);
   const tileOf = (e: Event) => {
     const t = e.target as HTMLElement;
     return t.closest('[data-act], .yt-bar, .yt-q, button, input') ? null : t.closest<HTMLElement>('.tile');
@@ -5272,21 +5934,21 @@ function renderVoicebar() {
   if (!vb) return;
   if (C.state === 'idle' || !callKey()) { vb.hidden = true; vb.innerHTML = ''; return; }
   const scr = C.room?.localParticipant.isScreenShareEnabled ?? false;
-  const st = C.state === 'calling' ? ['wait', 'Вызов…'] : C.net ? ['warn', 'Восстанавливаю связь'] : !C.room ? ['wait', 'Подключение…'] : ['', 'Голос подключён'];
+  const st = C.state === 'calling' ? ['wait', 'Вызов…'] : C.net ? ['warn', 'Восстанавливаем связь'] : C.room?.state !== 'connected' ? ['wait', 'Подключение…'] : ['', 'Голос подключён'];
   vb.hidden = false;
   const vbAct = C.channelId ? 'data-act="vchannel"' : `data-act="${C.gid ? 'gopen' : 'open'}" data-id="${C.gid || C.peer!.id}"`;
   vb.innerHTML = `
     <div class="vb-row">
       <div class="vb-info" ${vbAct} title="Открыть беседу">
         <div class="vb-st ${st[0]}">${ic('signal', 16)}${st[1]}</div>
-        <div class="vb-peer">${esc(callName())}${C.relay || C.relayAuto || C.vpn ? ' • TCP' : ''}</div>
+        <div class="vb-peer">${esc(callName())}${C.tcp ? ' • TCP' : ''}</div>
       </div>
       <button class="ibtn" data-act="cstats" title="Статистика соединения">${ic('signal', 18)}</button>
       <button class="ibtn" data-act="hangup" title="Отключиться">${ic('hangup')}</button>
     </div>
     <div class="vb-btns">
       <button class="vbtn ${callExtras?.isCameraEnabled() ? 'on' : ''}" data-act="cam" title="Камера">${ic(callExtras?.isCameraEnabled() ? 'camera' : 'cameraOff')}</button>
-      <button class="vbtn ${scr ? 'on' : ''}" data-act="screen" title="${scr ? 'Остановить демонстрацию' : 'Демонстрация экрана'}">${ic('screen')}</button>
+      ${typeof navigator.mediaDevices?.getDisplayMedia === 'function' ? `<button class="vbtn ${scr ? 'on' : ''}" data-act="screen" title="${scr ? 'Остановить демонстрацию' : 'Демонстрация экрана'}">${ic('screen')}</button>` : ''}
       <button class="vbtn" data-act="sb" title="Звуковая панель">${ic('soundboard')}</button>
       <button class="vbtn ${callW.on() ? 'on' : ''}" data-act="yt" title="Смотреть и слушать вместе: YouTube, Spotify, музыка">${ic('music')}</button>
       <button class="vbtn" data-act="settings" data-tab="voice" title="Настройки голоса">${ic('gear')}</button>
@@ -5462,6 +6124,15 @@ function layoutStage() {
     return;
   }
   const n = tiles.length;
+  // Two people should occupy the available space on a phone. Use portrait tiles
+  // for cameras only. Shared screens and video players keep their wide aspect.
+  if (n <= 2 && tiles.every(t => t.classList.contains('user')) && W < 620) {
+    const stack = n === 2 && H > W * 1.18;
+    const width = stack ? W : (W - gap * (n - 1)) / n;
+    const height = stack ? (H - gap) / n : H;
+    tiles.forEach((t, i) => place(t, stack ? 0 : i * (width + gap), stack ? i * (height + gap) : 0, width, height));
+    return;
+  }
   let cols = 1, w = 0;
   for (let c = 1; c <= n; c++) {
     const rows = Math.ceil(n / c);
@@ -5598,7 +6269,7 @@ async function mediaInfo(it: Item): Promise<string> {
   return t;
 }
 // Вход в Spotify / YouTube — окно в том же профиле WebView2 (только приложение для Windows)
-const loginWin = tauri && !ANDROID && OS_NAME === 'Windows'
+const loginWin = tauri && !ANDROID && !localPreview && OS_NAME === 'Windows'
   ? (service: 'spotify' | 'youtube') => { tauri.invoke('login_window', { service }).catch(() => toast('Не удалось открыть окно входа')); }
   : undefined;
 async function youtubeSource(id:string):Promise<{video:string;audio:string|null}>{
@@ -5675,7 +6346,7 @@ function joinParty(conv: string, item?: Item) {
   P.conv = conv;
   P.who = [];
   P.start = { item };
-  if (S.ws?.readyState !== WebSocket.OPEN) { P.conv = ''; P.start = null; return toast('Нет связи с сервером'); }
+  if (!socket.connected) { P.conv = ''; P.start = null; return toast('Нет связи с сервером'); }
   wsSend({ type: 'party_join', conv });
   renderParty();
 }
@@ -5999,15 +6670,36 @@ function soundDlg(edit?: SbSound) {
 }
 
 // ---------- настройки ----------
-type SetTab = 'account' | 'profile' | 'security' | 'appearance' | 'voice' | 'sounds' | 'assistant';
+const sections = {
+  account: ['Учётная запись', 'account'],
+  profile: ['Профиль', 'edit'],
+  security: ['Безопасность', 'shield'],
+  appearance: ['Внешний вид', 'palette'],
+  messages: ['Чат и уведомления', 'chat'],
+  voice: ['Голос и видео', 'headset'],
+  sounds: ['Звуки', 'volume'],
+  assistant: ['ИИ-помощник', 'logo'],
+} as const;
+type SetTab = keyof typeof sections;
+let settingsOpener: HTMLElement | null = null;
 let setTab: SetTab = 'account';
 let ringPreview = false;
-let micTest: { stream: MediaStream; ctx: AudioContext; audio: HTMLAudioElement; raf: number } | null = null;
+let devices: ReturnType<typeof bindDevices> | undefined;
 
 function openSettings(tab: SetTab) {
   if (!S.me) return;
-  if (setTab !== tab && profDirty()) return shakeSavebar();
+  const select = document.querySelector<HTMLSelectElement>('#settings-section');
+  if (setTab !== tab && profDirty()) {
+    if (select) select.value = setTab;
+    return shakeSavebar();
+  }
+  if (setTab !== tab) {
+    dropDraft();
+    if (ringPreview && !ringing()) ringtone(false);
+    ringPreview = false;
+  }
   setTab = tab;
+  if (select) select.value = tab;
   // окно настроек уже открыто — меняем только содержимое вкладки, без повторной анимации появления
   if (document.querySelector('#layer .settings')) {
     document.querySelectorAll<HTMLElement>('#layer .set-nav .sn[data-set]').forEach((b) => b.classList.toggle('sel', b.dataset.set === tab));
@@ -6015,39 +6707,54 @@ function openSettings(tab: SetTab) {
     document.querySelector('.set-body')?.scrollTo(0, 0);
     return renderSettingsTab();
   }
-  const prevScroll = 0;
-  const navBtn = (t: SetTab, title: string) => `<button class="sn ${setTab === t ? 'sel' : ''}" data-set="${t}">${title}</button>`;
+  settingsOpener = document.activeElement as HTMLElement;
+  closeMenu();
+  chatUx?.closePopovers();
+  const tabs = Object.keys(sections) as SetTab[];
+  const navBtn = (t: SetTab) => `<button class="sn ${setTab === t ? 'sel' : ''}" data-set="${t}">${ic(sections[t][1], 19)}${sections[t][0]}</button>`;
   $('#layer').innerHTML = `
-    <div class="settings">
-      <nav class="set-nav"><div class="set-nav-in">
-        <div class="set-me">${avatar(S.me, 40)}<div><b>${esc(uname(S.me))}</b><span>Startrack ${__APP_VERSION__}</span></div></div>
-        <h5>Настройки пользователя</h5>
-        ${navBtn('account', 'Моя учётная запись')}
-        ${navBtn('profile', 'Профиль')}
-        ${navBtn('security', 'Безопасность')}
-        <h5>Настройки приложения</h5>
-        ${navBtn('appearance', 'Внешний вид')}
-        ${navBtn('voice', 'Голос и видео')}
-        ${navBtn('sounds', 'Звуки')}
-        ${navBtn('assistant', verityPersonality() ? 'Чат-бот Верити' : 'ИИ-помощник')}
-        <hr>
-        <button class="sn danger" data-set="logout">Выйти ${ic('hangup', 16)}</button>
-      </div></nav>
+    <div class="settings" role="dialog" aria-label="Настройки" aria-modal="true">
+      <nav class="set-nav" aria-label="Разделы настроек">
+        <label class="set-handheld">
+          ${ic('gear')}
+          <select id="settings-section" aria-label="Раздел настроек">
+            ${tabs.map(t => `<option value="${t}" ${setTab === t ? 'selected' : ''}>${sections[t][0]}</option>`).join('')}
+          </select>
+          ${ic('chevronDown', 18)}
+        </label>
+        <div class="set-nav-in">
+          <div class="set-me">${avatar(S.me, 40)}<div><b>${esc(uname(S.me))}</b><span>Startrack ${__APP_VERSION__}</span></div></div>
+          <h5>Личные настройки</h5>
+          ${tabs.slice(0,3).map(navBtn).join('')}
+          <h5>Приложение</h5>
+          ${tabs.slice(3).map(navBtn).join('')}
+          <hr>
+          <button class="sn danger" data-set="logout">${ic('leave', 19)}Выйти</button>
+        </div>
+      </nav>
       <div class="set-body">
         <div class="set-content" id="setc"></div>
-        <button class="set-close" data-set="close" title="Закрыть">${ic('close', 18)}<span>ESC</span></button>
+        <button class="set-close" data-set="close" title="Закрыть" aria-label="Закрыть настройки">${ic('close', 18)}<span>Esc</span></button>
       </div>
     </div>`;
-  const navIn = document.querySelector<HTMLElement>('.set-nav-in');
-  hScroll(navIn, prevScroll);
-  navIn?.querySelector<HTMLElement>('.sn.sel')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  const picker = $<HTMLSelectElement>('#settings-section');
+  picker.onchange = () => openSettings(picker.value as SetTab);
+  $('#root').inert = true;
+  const activeTab = $('.set-nav-in .sn.sel');
+  (picker.offsetWidth ? picker : activeTab).focus({ preventScroll: true });
+  activeTab.scrollIntoView({ block: 'nearest' });
   $('#layer').onclick = (e) => {
     const b = (e.target as HTMLElement).closest<HTMLElement>('[data-set]');
     if (!b) return;
     const t = b.dataset.set!;
     if (t === 'close') return closeSettings();
-    if (t === 'logout') return profDirty() ? shakeSavebar() : logout();
-    openSettings(t as SetTab);
+    if (t === 'logout') {
+      if (profDirty()) return shakeSavebar();
+      void confirmDlg('Выйти из Startrack?', 'Для повторного входа потребуется пароль. Неотправленные сообщения будут удалены.', 'Выйти')
+        .then(ok => { if (ok) logout(); });
+      return;
+    }
+    if (t !== setTab) openSettings(t as SetTab);
   };
   renderSettingsTab();
 }
@@ -6056,10 +6763,16 @@ function openSettings(tab: SetTab) {
 function closeSettings(force = false) {
   if (!force && profDirty()) return shakeSavebar();
   dropDraft();
-  stopMicTest();
+  devices?.destroy();
+  devices = undefined;
   if (ringPreview && !ringing()) ringtone(false);
   ringPreview = false;
   $('#layer').innerHTML = '';
+  $('#layer').onclick = null;
+  $('#root').inert = false;
+  if (S.me && conv()) observeMessages();
+  if (!force && settingsOpener?.isConnected) settingsOpener.focus({ preventScroll: true });
+  settingsOpener = null;
 }
 
 document.addEventListener('keydown', (e) => {
@@ -6070,38 +6783,93 @@ document.addEventListener('keydown', (e) => {
   else if (document.querySelector('.dlg-bg')) closeDlg();
   else if (document.querySelector('.sb-pop')) closeSoundboard();
   else if (document.querySelector('.lightbox')) closeViewer();
-  else if (document.querySelector('.dlg-bg')) closeDlg();
   else if (document.querySelector('.settings')) closeSettings();
 });
 
+function bindDesktopSettings() {
+  const game = document.getElementById('gameson') as HTMLInputElement | null;
+  if (game) game.onchange = () => { store.set('games', game.checked ? '1' : '0'); scanGames(); };
+  const desktop = document.getElementById('deskprefs');
+  if (!desktop) return;
+  tauri.invoke('desktop_prefs').then((p: { tray: boolean; autostart: boolean }) => {
+    if (!desktop.isConnected) return;
+    desktop.innerHTML = `
+      <label class="switch-row"><div><b>Сворачивать в трей при закрытии</b><span>Startrack продолжит принимать сообщения и звонки.</span></div>
+        <input type="checkbox" class="switch" id="trayon" ${p.tray ? 'checked' : ''}></label>
+      <label class="switch-row"><div><b>Запускать вместе с ${OS_NAME === 'Windows' ? 'Windows' : 'системой'}</b><span>При входе в систему Startrack откроется в трее.</span></div>
+        <input type="checkbox" class="switch" id="autoon" ${p.autostart ? 'checked' : ''}></label>`;
+    const bind = (id: string, cmd: string) => {
+      const field = $<HTMLInputElement>(id, desktop);
+      field.onchange = async () => {
+        field.disabled = true;
+        try {
+          const result = await tauri.invoke(cmd, { on: field.checked });
+          if (typeof result === 'boolean') field.checked = result;
+        } catch (e) { field.checked = !field.checked; toast(String(e)); }
+        finally { field.disabled = false; }
+      };
+    };
+    bind('#trayon', 'set_tray');
+    bind('#autoon', 'set_autostart');
+  }, () => {}); // Older desktop builds have no preferences command.
+}
+
 function renderSettingsTab() {
-  stopMicTest();
+  devices?.destroy();
+  devices = undefined;
   const box = document.getElementById('setc');
   if (!box || !S.me) return;
   const me = S.me;
+  box.dataset.section = setTab;
   if (setTab === 'profile') return renderProfileEditor(box);
   if (setTab === 'account') {
     box.innerHTML = `
-      <h2>Моя учётная запись</h2>
+      <h2>Учётная запись</h2>
       <div class="acct">
         <div class="acct-banner" style="${bannerStyle(me)}"></div>
-        <div class="acct-head">${avatar(me, 80, true)}<b>${esc(uname(me))}</b><div class="acct-head-btns"><button class="btn" data-set="profile">Редактировать профиль</button><button class="btn sec" data-set="security">Безопасность</button></div></div>
-        <div class="acct-box">
-          <div class="acct-f"><h4>Отображаемое имя</h4><span>${esc(me.display || 'Не задано')}</span></div>
-          <div class="acct-f"><h4>Имя пользователя</h4><span>${esc(me.username)}</span></div>
-          <div class="acct-f"><h4>ID</h4><span>#${me.id}</span></div>
-          <div class="acct-f"><h4>Сервер</h4><span>${esc(S.server)}</span></div>
+        <div class="acct-head">
+          ${avatar(me, 80, true)}
+          <div class="acct-id"><b>${esc(uname(me))}</b><span>@${esc(me.username)}</span></div>
+        </div>
+        <div class="acct-head-btns">
+          <button class="btn" data-set="profile">${ic('edit', 16)}Изменить профиль</button>
+          <button class="btn sec" data-set="security">${ic('lock', 16)}Сменить пароль</button>
         </div>
       </div>
+      <div class="acct-details">
+        <div class="acct-f"><h4>Имя пользователя</h4><span>${esc(me.username)}</span></div>
+        <div class="acct-f"><h4>ID пользователя</h4><span>${me.id}</span></div>
+        <button class="btn sec" id="copy-user" title="Скопировать имя пользователя">${ic('copy', 16)}Скопировать ник</button>
+      </div>
+      <h3>Подключение</h3>
+      <div class="network-card">
+        <div><b id="network-status" role="status"></b><span>${esc(S.server)}</span></div>
+        <button class="btn sec" id="network-check">Проверить</button>
+      </div>
+      ${tauri && !ANDROID && !localPreview ? `
+        <h3>На этом устройстве</h3>
+        <label class="switch-row"><div><b>Показывать, во что я играю</b><span>Друзьям будут видны игра и время в игре.</span></div>
+          <input type="checkbox" class="switch" id="gameson" ${store.get('games') !== '0' ? 'checked' : ''}></label>
+        <div id="deskprefs"></div>` : ''}
       <hr>
-      <h3>Выход</h3>
-      <p class="set-hint">Выйти из учётной записи на этом компьютере.</p>
-      <button class="btn red" data-set="logout">Выйти</button>`;
+      <button class="btn sec btn-exit" data-set="logout">${ic('leave', 17)}Выйти на этом устройстве</button>`;
+    showLinkState();
+    $('#copy-user').onclick = async () => {
+      try { await navigator.clipboard.writeText(me.username); toast('Ник скопирован'); }
+      catch { toast('Нет доступа к буферу обмена. Выделите и скопируйте ник вручную.'); }
+    };
+    $('#network-check').onclick = () => {
+      if (socket.connected && socket.canProbe) {
+        $('#network-status').textContent = 'Проверяем связь…';
+        socket.probe();
+      } else socket.retryNow();
+    };
+    bindDesktopSettings();
     return;
   }
   if (setTab === 'security') {
     box.innerHTML = `
-      <h2>Настройки безопасности</h2>
+      <h2>Безопасность</h2>
       <div class="sec-card">
         <h3>Смена пароля</h3>
         <p class="set-hint">После смены пароля на других устройствах потребуется войти заново.</p>
@@ -6124,7 +6892,36 @@ function renderSettingsTab() {
             <button type="submit" class="btn" id="secSubmit">Сохранить новый пароль</button>
           </div>
         </form>
-      </div>`;
+      </div>
+      <h3>Заблокированные пользователи</h3>
+      <div id="block-list" class="settings-list" aria-live="polite">Загружаем список…</div>`;
+    const list = $('#block-list', box);
+    const load = async () => {
+      if (!chatUx) return;
+      try {
+        const blocked = await chatUx.loadBlocked();
+        if (!list.isConnected) return;
+        list.innerHTML = blocked.length ? blocked.map(user => `
+          <div class="blocked-user">
+            ${avatar(user, 36)}<div><b>${esc(uname(user))}</b><span>@${esc(user.username)}</span></div>
+            <button class="btn sec" data-unblock="${user.id}">Разблокировать</button>
+          </div>`).join('') : '<p class="set-hint">Заблокированных пользователей нет.</p>';
+        list.querySelectorAll<HTMLButtonElement>('[data-unblock]').forEach(btn => {
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try {
+              const id = Number(btn.dataset.unblock);
+              if (chatUx?.isUserBlocked(id)) await chatUx.toggleBlockUser(id);
+              await load();
+            } catch (error) { btn.disabled = false; toast((error as Error).message); }
+          };
+        });
+      } catch {
+        list.innerHTML = '<span>Не удалось загрузить список.</span> <button class="btn sec">Повторить</button>';
+        $('button', list).onclick = load;
+      }
+    };
+    void load();
     const form = $<HTMLFormElement>('#secForm', box);
     const errBox = $('#secErr', box);
     const okBox = $('#secOk', box);
@@ -6133,9 +6930,9 @@ function renderSettingsTab() {
       e.preventDefault();
       errBox.hidden = true;
       okBox.hidden = true;
-      const oldPass = ($<HTMLInputElement>('#oldPass', box).value || '').trim();
-      const newPass = ($<HTMLInputElement>('#newPass', box).value || '').trim();
-      const repPass = ($<HTMLInputElement>('#repPass', box).value || '').trim();
+      const oldPass = $<HTMLInputElement>('#oldPass', box).value;
+      const newPass = $<HTMLInputElement>('#newPass', box).value;
+      const repPass = $<HTMLInputElement>('#repPass', box).value;
       if (!oldPass) {
         errBox.textContent = 'Введите текущий пароль';
         errBox.hidden = false;
@@ -6163,6 +6960,7 @@ function renderSettingsTab() {
         if (res.token) {
           S.token = res.token;
           store.set('token', res.token);
+          socket.retryNow();
         }
         okBox.textContent = 'Пароль успешно изменён!';
         okBox.hidden = false;
@@ -6176,6 +6974,53 @@ function renderSettingsTab() {
         submitBtn.textContent = 'Сохранить новый пароль';
       }
     };
+    return;
+  }
+  if (setTab === 'messages') {
+    const toggle = (key: string, title: string, hint: string, enabled = store.get(key) !== '0') => `
+      <label class="switch-row">
+        <div><b>${title}</b><span>${hint}</span></div>
+        <input class="switch" type="checkbox" data-pref="${key}" ${enabled ? 'checked' : ''}>
+      </label>`;
+    box.innerHTML = `
+      <h2>Чат и уведомления</h2>
+      <h3>Сообщения</h3>
+      ${toggle('enterSends', 'Отправлять по Enter', 'Shift + Enter всегда переносит строку. Ctrl + Enter отправляет сообщение при любом режиме.', enterSends())}
+      ${toggle('chatPreviews', 'Показывать текст в списке чатов', 'Если выключить, под именем будет виден только статус или число участников.')}
+      <div id="ux-appearance"></div>
+      <h3>Уведомления</h3>
+      ${toggle('notify', 'Всплывающие уведомления', 'О новых сообщениях и звонках на этом устройстве.')}
+      ${toggle('notifyPreview', 'Показывать текст в уведомлении', 'Если выключить, текст сообщения и имя вложения будут скрыты.')}
+      <div id="notification-permission"></div>
+      <p class="set-hint">Уведомления отдельной беседы можно изменить с помощью колокольчика в её меню.</p>
+      <button type="button" class="btn sec" id="chat-shortcuts">${ic('keyboard', 18)}Горячие клавиши</button>`;
+    $('#chat-shortcuts', box).onclick = () => quickSwitcher?.openShortcuts();
+    chatUx?.renderAppearanceControls($('#ux-appearance', box));
+    const permission = $('#notification-permission', box);
+    const update = () => {
+      const enabled = store.get('notify') !== '0';
+      $<HTMLInputElement>('[data-pref="notifyPreview"]', box).disabled = !enabled;
+      permission.innerHTML = '';
+      if (tauri || !enabled) return;
+      if (!('Notification' in window)) { permission.textContent = 'В этом браузере системные уведомления недоступны.'; return; }
+      if (Notification.permission === 'granted') { permission.textContent = 'Браузер разрешил уведомления.'; return; }
+      if (Notification.permission === 'denied') { permission.textContent = 'Разрешите уведомления для этого сайта в настройках браузера.'; return; }
+      permission.innerHTML = '<button class="btn sec" id="notifyperm">Разрешить уведомления в браузере</button>';
+      $('#notifyperm', box).onclick = async () => {
+        try { await Notification.requestPermission(); update(); }
+        catch { toast('Не удалось запросить разрешение браузера.'); }
+      };
+    };
+    box.querySelectorAll<HTMLInputElement>('[data-pref]').forEach(input => {
+      input.onchange = () => {
+        const key = input.dataset.pref!;
+        store.set(key, input.checked ? '1' : '0');
+        if (key === 'chatPreviews') renderDmList();
+        if (key === 'enterSends') document.querySelector('#send textarea')?.setAttribute('enterkeyhint', input.checked ? 'send' : 'enter');
+        if (key === 'notify') update();
+      };
+    });
+    update();
     return;
   }
   if (setTab === 'appearance') {
@@ -6209,12 +7054,12 @@ function renderSettingsTab() {
           return `
             <button type="button" class="swatch-item ${sel ? 'sel' : ''} ${t.id === 'custom' ? 'swatch-custom' : ''}"
                     data-tid="${t.id}" aria-label="${esc(t.name)}" aria-pressed="${sel}"
-                    ${t.id === DEFAULT_THEME ? '' : `style="background:${bg};"`}>
+                    ${t.id === DEFAULT_THEME || t.id === 'vice-city' ? '' : `style="background:${bg};"`}>
               ${t.id === 'custom' ? `
                 <span class="swatch-icon">${ic('palette', 26)}</span>
               ` : ''}
               ${sel ? `<span class="swatch-check">${ic('check', 14)}</span>` : ''}
-              <span class="${t.id === DEFAULT_THEME ? 'swatch-name' : 'swatch-tooltip'}">${esc(t.name)}</span>
+              <span class="swatch-name">${esc(t.name)}</span>
             </button>
           `;
         }).join('')}
@@ -6243,37 +7088,24 @@ function renderSettingsTab() {
         </div>
       ` : ''}
 
-      <div class="setting-group-title">Отображение чата</div>
-      <div id="ux-appearance" style="margin-top: 10px;"></div>
-
-      <div class="setting-group-title" style="margin-top: 24px;">Персонализация и маскот</div>
-      <label class="switch-row" style="margin-top: 10px;">
+      <h3>Анимация и оформление</h3>
+      <label class="switch-row">
+        <div>
+          <b>Уменьшить движение</b>
+          <span>Убрать анимации и плавные переходы. Если они отключены в системе, Startrack учтёт это автоматически.</span>
+        </div>
+        <input type="checkbox" class="switch" id="less-motion" ${store.get('lessMotion') === '1' ? 'checked' : ''}>
+      </label>
+      <label class="switch-row">
         <div>
           <b>Маскот Нова</b>
-          <span>Отображать космическую помощницу Нову на пустых экранах и в начале новых бесед</span>
+          <span>Показывать Нову на пустых экранах и в начале новых бесед.</span>
         </div>
         <input type="checkbox" class="switch" id="mascot_toggle" ${mascotOn() ? 'checked' : ''}>
       </label>
-
-      <div class="setting-group-title" style="margin-top: 24px;">${verityPersonality() ? 'ИИ-помощник Верити™' : 'ИИ-помощник Startrack'}</div>
-      <label class="switch-row" style="margin-top: 10px;">
-        <span class="v-av" style="display:flex;align-items:center;flex:none;">${verityPersonality() ? verityFace('smile', 32) : aiAvatar(32)}</span>
-        <div>
-          <b>Отображать ${verityPersonality() ? 'Верити' : 'ИИ-помощника'} в личных сообщениях</b>
-          <span>Чат-бот помощник на базе нейросети прямо в Startrack</span>
-        </div>
-        <input type="checkbox" class="switch" id="verity_app_toggle" ${verityOn() ? 'checked' : ''}>
-      </label>
-
-      <label class="switch-row" style="margin-top: 10px;">
-        <span style="font-size:24px;line-height:1;flex:none;">🎭</span>
-        <div>
-          <b>Личность Верити (персонаж из Minecraft)</b>
-          <span>Эмоции, живые реакции на тон общения и розыгрыши. При отключении — нейтральный вежливый ассистент без имени Верити.</span>
-        </div>
-        <input type="checkbox" class="switch" id="verity_pers_app_toggle" ${verityPersonality() ? 'checked' : ''}>
-      </label>
     `;
+    const motion = $<HTMLInputElement>('#less-motion', box);
+    motion.onchange = () => { store.set('lessMotion', motion.checked ? '1' : '0'); setMotion(); };
 
     box.querySelectorAll<HTMLButtonElement>('[data-tid]').forEach((c) => {
       c.onclick = (event) => {
@@ -6284,49 +7116,11 @@ function renderSettingsTab() {
       };
     });
 
-    const uxApp = document.getElementById('ux-appearance');
-    if (uxApp && chatUx) chatUx.renderAppearanceControls(uxApp);
-
     const mToggle = document.getElementById('mascot_toggle') as HTMLInputElement | null;
     if (mToggle) {
       mToggle.onchange = () => {
         store.set('mascot', mToggle.checked ? '1' : '0');
         renderChat();
-      };
-    }
-
-    const vAppToggle = document.getElementById('verity_app_toggle') as HTMLInputElement | null;
-    if (vAppToggle) {
-      vAppToggle.onchange = () => {
-        const on = vAppToggle.checked;
-        const pers = verityPersonality();
-        store.set('verity', on ? '1' : '0');
-        if (!on) {
-          if (verityOpen()) {
-            closeVerity();
-            goHome();
-          }
-          stopPranks();
-          toast(pers ? 'Чат-бот Верити скрыт' : 'ИИ-помощник скрыт');
-        } else {
-          toast(pers ? 'Чат-бот Верити включён в личных сообщениях' : 'ИИ-помощник включён в личных сообщениях');
-        }
-        renderFriends();
-        renderChat();
-        renderSettingsTab();
-      };
-    }
-
-    const vPersAppToggle = document.getElementById('verity_pers_app_toggle') as HTMLInputElement | null;
-    if (vPersAppToggle) {
-      vPersAppToggle.onchange = () => {
-        const pers = vPersAppToggle.checked;
-        store.set('verity_pers', pers ? '1' : '0');
-        if (!pers) stopPranks();
-        toast(pers ? 'Личность Верити включена' : 'Личность Верити выключена (нейтральный режим)');
-        renderFriends();
-        renderChat();
-        renderSettingsTab();
       };
     }
 
@@ -6414,7 +7208,7 @@ function renderSettingsTab() {
         <div class="v-settings-actions" style="margin-top:20px;">
           <h3>Что умеет</h3>
           <p class="set-hint">Можно прислать ему фото, видео, аудио, документы и ссылки — он посмотрит и сам сходит по ссылке, а свежее найдёт в интернете.</p>
-          ${!ANDROID && tauri ? `
+          ${!ANDROID && tauri && !localPreview ? `
           <div id="vPcSec" hidden>
           <h3 style="margin-top:24px;">Доступ к компьютеру</h3>
           <p class="set-hint">${pers ? 'Верити может' : 'Ассистент может'} работать на этом компьютере как ассистент-программист: писать и запускать код, выполнять команды, открывать программы, файлы и сайты. В своей рабочей папке он хозяйничает сам, а всё остальное делает только после «Разрешить» в системном окне.</p>
@@ -6510,7 +7304,7 @@ function renderSettingsTab() {
       <div class="ring-card">
         <span class="ring-ic">${ic('bell', 22)}</span>
         <div><b>${name ? esc(name) : server ? 'Мелодия сервера' : 'Стандартная (Glass Bell)'}</b>
-          <span>${name ? 'Своя мелодия — хранится на этом компьютере' : server ? 'Общая мелодия, загружена с сервера' : 'Мелодия Startrack (Glass Bell Arpeggio)'}</span></div>
+          <span>${name ? 'Своя мелодия на этом устройстве' : server ? 'Общая мелодия, загружена с сервера' : 'Мелодия Startrack (Glass Bell Arpeggio)'}</span></div>
         <button class="rbtn" id="rplay" title="Прослушать">${ic(ringPreview ? 'stop' : 'play')}</button>
       </div>
       <div class="row">
@@ -6519,13 +7313,6 @@ function renderSettingsTab() {
       </div>
       <input type="file" id="rfile" accept="audio/*" hidden>
       <hr>
-      <div class="switch-row"><div><b>Всплывающие уведомления</b><span>Сообщения и звонки${!tauri?' · Разрешите уведомления в браузере':''}</span></div>
-        <input type="checkbox" class="switch" id="notifyon" ${store.get('notify') !== '0' ? 'checked' : ''}></div>
-      ${!tauri && 'Notification' in window?'<button class="btn sec" id="notifyperm">Разрешить уведомления в браузере</button>':''}
-      ${tauri && !ANDROID ? `<div class="switch-row"><div><b>Показывать, во что я играю</b><span>Друзья увидят в профиле запущенную игру и сколько вы в неё играете, как в Discord</span></div>
-        <input type="checkbox" class="switch" id="gameson" ${store.get('games') !== '0' ? 'checked' : ''}></div>` : ''}
-      ${tauri && !ANDROID ? '<div id="deskprefs"></div>' : ''}
-      ${tauri ? '<hr>' : ''}
       <h3>Звуки приложения</h3>
       <label class="fld sfx-vol"><span>Громкость звуков</span><input type="range" id="sfxvol" min="0" max="100" value="${Math.round(sfxVol * 100)}"></label>
       ${(Object.keys(SFX_GROUPS) as SfxGroup[]).map((g) => `
@@ -6538,26 +7325,6 @@ function renderSettingsTab() {
       all.forEach((x, i) => setTimeout(() => sfx(x, true), i * 700));
     }));
     box.querySelectorAll<HTMLInputElement>('[data-sfxon]').forEach((c) => (c.onchange = () => setSfxOn(c.dataset.sfxon as SfxGroup, c.checked)));
-    const nt = document.getElementById('notifyon') as HTMLInputElement | null;
-    if (nt) nt.onchange = () => store.set('notify', nt.checked ? '1' : '0');
-    const permission=document.getElementById('notifyperm') as HTMLButtonElement|null;
-    if(permission)permission.onclick=async()=>{const result=await Notification.requestPermission();permission.textContent=result==='granted'?'Уведомления разрешены':'Разрешите уведомления в настройках сайта';};
-    const gm = document.getElementById('gameson') as HTMLInputElement | null;
-    if (gm) gm.onchange = () => { store.set('games', gm.checked ? '1' : '0'); scanGames(); };
-    // трей и автозапуск (старые сборки этих команд не знают — тогда переключателей нет)
-    const dp = document.getElementById('deskprefs');
-    if (dp) tauri.invoke('desktop_prefs').then((p: { tray: boolean; autostart: boolean }) => {
-      dp.innerHTML = `
-        <div class="switch-row"><div><b>Сворачивать в трей при закрытии</b><span>Крестик прячет окно, как в Discord: сообщения и звонки продолжают работать. Открыть — значок Startrack в трее</span></div>
-          <input type="checkbox" class="switch" id="trayon" ${p.tray ? 'checked' : ''}></div>
-        <div class="switch-row"><div><b>Запускать вместе с ${OS_NAME === 'Windows' ? 'Windows' : 'системой'}</b><span>Startrack сам откроется в трее при входе в систему — чтобы не пропускать сообщения и звонки</span></div>
-          <input type="checkbox" class="switch" id="autoon" ${p.autostart ? 'checked' : ''}></div>`;
-      const tr = $<HTMLInputElement>('#trayon'), au = $<HTMLInputElement>('#autoon');
-      tr.onchange = () => tauri.invoke('set_tray', { on: tr.checked });
-      au.onchange = () => tauri.invoke('set_autostart', { on: au.checked })
-        .then((on: boolean) => { au.checked = on; })
-        .catch((e: unknown) => { au.checked = !au.checked; toast(String(e)); });
-    }, () => {});
     $('#rplay').onclick = () => {
       if (ringing()) return;
       ringPreview = !ringPreview;
@@ -6594,20 +7361,27 @@ function renderSettingsTab() {
     <div class="grid2">
       <label class="fld"><span>Микрофон</span><select id="smic"><option>Загрузка…</option></select></label>
       <label class="fld"><span>Динамики</span><select id="sout"><option>Загрузка…</option></select></label>
-      <div></div>
       <label class="fld"><span>Громкость звука</span><input type="range" id="svol" min="0" max="100" value="${Math.round(C.vol * 100)}"></label>
     </div>
     <div class="mictest">
       <button class="btn" id="smt">Проверка микрофона</button>
       <div class="meter" id="meter">${'<i></i>'.repeat(48)}</div>
     </div>
-    <p class="set-hint">Скажите что-нибудь — мы проиграем ваш голос, чтобы вы услышали себя.</p>
+    <p class="set-hint">Для проверки наденьте наушники. Вы услышите свой голос и увидите уровень сигнала.</p>
     <hr>
-    <h3>Профиль ввода</h3>
+    <h3>Камера</h3>
+    <div class="device-camera">
+      <label class="fld"><span>Видеовход</span><select id="scam"><option>Загрузка…</option></select></label>
+      <button class="btn" id="sct" aria-controls="camera-preview">Проверка камеры</button>
+    </div>
+    <video id="camera-preview" muted playsinline hidden aria-label="Предпросмотр с камеры"></video>
+    <p class="set-hint">Во время проверки видео видите только вы.</p>
+    <hr>
+    <h3>Обработка голоса</h3>
     <label class="radio"><input type="radio" name="prof" value="1" ${C.ns ? 'checked' : ''}><div><b>Изоляция голоса</b><span>Только ваш голос: шумоподавление, эхоподавление и автоусиление</span></div></label>
     <label class="radio"><input type="radio" name="prof" value="0" ${C.ns ? '' : 'checked'}><div><b>Студия</b><span>Чистый звук: открытый микрофон без обработки</span></div></label>
     <hr>
-    <h3>Режим микрофона (Push-to-Talk)</h3>
+    <h3>Режим микрофона</h3>
     <div id="ce-ptt-settings"></div>
     <hr>
     <h3>Демонстрация экрана</h3>
@@ -6631,14 +7405,15 @@ function renderSettingsTab() {
     C.vol = Number((e.target as HTMLInputElement).value) / 100;
     store.set('vol', String(C.vol));
     applyVolumes();
-    if (micTest) micTest.audio.volume = C.vol;
+    devices?.setVolume();
   };
   box.querySelectorAll<HTMLInputElement>('input[name=prof]').forEach((r) => (r.onchange = () => {
     C.ns = r.value === '1';
     store.set('ns', C.ns ? '1' : '0');
     const t = C.room?.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
-    t?.restartTrack({ deviceId: C.micId || undefined, echoCancellation: C.ns, noiseSuppression: C.ns, autoGainControl: C.ns });
-    if (micTest) { stopMicTest(); startMicTest(); }
+    t?.restartTrack({ deviceId: C.micId || undefined, echoCancellation: C.ns, noiseSuppression: C.ns, autoGainControl: C.ns })
+      .catch(() => toast('Не удалось применить настройки микрофона в этом звонке.'));
+    devices?.refreshMic();
   }));
   $<HTMLInputElement>('#srelay').onchange = (e) => {
     const on = (e.target as HTMLInputElement).checked;
@@ -6646,10 +7421,22 @@ function renderSettingsTab() {
     setRelay(on);
     if (C.room) toast('Применится со следующего звонка');
   };
-  $('#smt').onclick = () => (micTest ? stopMicTest() : startMicTest());
+  devices = bindDevices(box, {
+    current: kind => kind === 'videoinput' ? callExtras?.getSelectedCameraId() || '' : kind === 'audioinput' ? C.micId : C.outId,
+    async change(kind, id) {
+      if (kind === 'videoinput') return callExtras?.setCameraDevice(id);
+      const key = kind === 'audioinput' ? 'micId' : 'outId';
+      if (C.room && !await C.room.switchActiveDevice(kind, id, !!id)) throw new Error();
+      C[key] = id;
+      store.set(key, id);
+      if (key === 'outId') { setSfxOutput(id); setAudioGainSink(id); }
+    },
+    volume: () => C.vol,
+    noiseSuppression: () => C.ns,
+    toast,
+  });
   const pttHost = document.getElementById('ce-ptt-settings');
   if (pttHost && callExtras) callExtras.renderPttSettings(pttHost);
-  fillDevices();
 }
 
 // ---------- редактор профиля ----------
@@ -6726,8 +7513,8 @@ function renderProfileEditor(box: HTMLElement) {
       <div class="pfe-prev"><h5>Предпросмотр</h5><div id="pf-preview"></div></div>
     </div>
     <input type="file" id="pf-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
-    <div class="savebar" hidden><span>Осторожно — у вас есть несохранённые изменения!</span>
-      <button class="btn lnk" id="pf-reset">Сбросить</button><button class="btn green" id="pf-save">Сохранить изменения</button></div>`;
+    <div class="savebar" hidden><span>Есть несохранённые изменения</span>
+      <button class="btn lnk" id="pf-reset">Сбросить</button><button class="btn green" id="pf-save">Сохранить</button></div>`;
   for (const k of ['display', 'pronouns', 'custom', 'bio'] as const) {
     const el = $<HTMLInputElement>('#pf-' + k);
     el.value = d[k];
@@ -6800,7 +7587,7 @@ async function saveProfile() {
   } catch (err) {
     toast((err as Error).message);
     btn.disabled = false;
-    btn.textContent = 'Сохранить изменения';
+    btn.textContent = 'Сохранить';
     drawPreview();
   }
 }
@@ -6941,76 +7728,6 @@ async function cropImage(file: File, kind: 'avatar' | 'banner'): Promise<Blob | 
   });
 }
 
-async function fillDevices() {
-  for (const [sel, kind, key] of [['#smic', 'audioinput', 'micId'], ['#sout', 'audiooutput', 'outId']] as const) {
-    let devs: MediaDeviceInfo[] = [];
-    try { devs = await Room.getLocalDevices(kind); } catch {}
-    const el = document.querySelector<HTMLSelectElement>(sel);
-    if (!el) return;
-    const cur = C.room?.getActiveDevice(kind) || C[key] || 'default';
-    el.innerHTML = devs.map((d) => `<option value="${esc(d.deviceId)}" ${d.deviceId === cur ? 'selected' : ''}>${esc(d.label || 'Устройство ' + d.deviceId.slice(0, 6))}</option>`).join('')
-      || '<option value="">Устройств не найдено</option>';
-    el.onchange = () => {
-      C[key] = el.value;
-      store.set(key, el.value);
-      if (key === 'outId') { setSfxOutput(el.value); setAudioGainSink(el.value); }
-      C.room?.switchActiveDevice(kind, el.value).catch(() => toast('Не удалось переключить устройство'));
-      if (micTest) { stopMicTest(); startMicTest(); }
-    };
-  }
-}
-
-// Проверка микрофона: индикатор громкости + воспроизведение своего голоса
-async function startMicTest() {
-  const btn = document.getElementById('smt');
-  if (!btn) return;
-  let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: C.micId ? { exact: C.micId } : undefined, echoCancellation: C.ns, noiseSuppression: C.ns, autoGainControl: C.ns },
-    });
-  } catch {
-    return toast('Нет доступа к микрофону');
-  }
-  if (!document.getElementById('smt')) { stream.getTracks().forEach((t) => t.stop()); return; }
-  stopMicTest();
-  const ctx = new AudioContext();
-  const an = ctx.createAnalyser();
-  an.fftSize = 1024;
-  ctx.createMediaStreamSource(stream).connect(an);
-  const audio = new Audio();
-  audio.srcObject = stream;
-  audio.volume = C.vol;
-  if (C.outId) await (audio as any).setSinkId?.(C.outId).catch(() => {});
-  audio.play().catch(() => {});
-  const buf = new Float32Array(an.fftSize);
-  const bars = [...document.querySelectorAll<HTMLElement>('#meter i')];
-  const tick = () => {
-    an.getFloatTimeDomainData(buf);
-    let peak = 0;
-    for (const v of buf) peak = Math.max(peak, Math.abs(v));
-    const level = Math.max(0, Math.min(1, (20 * Math.log10(peak || 1e-5) + 60) / 60)); // -60..0 дБ
-    const lit = Math.round(level * bars.length);
-    bars.forEach((b, i) => b.classList.toggle('lit', i < lit));
-    if (micTest) micTest.raf = requestAnimationFrame(tick);
-  };
-  micTest = { stream, ctx, audio, raf: requestAnimationFrame(tick) };
-  btn.textContent = 'Остановить проверку';
-  btn.classList.add('sec');
-}
-
-function stopMicTest() {
-  if (!micTest) return;
-  cancelAnimationFrame(micTest.raf);
-  micTest.stream.getTracks().forEach((t) => t.stop());
-  micTest.ctx.close();
-  micTest.audio.srcObject = null;
-  micTest = null;
-  document.querySelectorAll('#meter i').forEach((b) => b.classList.remove('lit'));
-  const btn = document.getElementById('smt');
-  if (btn) { btn.textContent = 'Проверка микрофона'; btn.classList.remove('sec'); }
-}
-
 // ---------- обновления ----------
 // Как в Discord: при запуске проверяем релиз на GitHub; есть новее — сразу скачиваем и ставим.
 // Не успели проверить за несколько секунд — пускаем в приложение, а найденное обновление
@@ -7066,7 +7783,7 @@ async function checkApk(): Promise<[string, string] | null> {
 }
 
 async function checkUpdate() {
-  if (!tauri || import.meta.env.DEV || U.version || updBusy) return !!U.version;
+  if (!tauri || localPreview || import.meta.env.DEV || U.version || updBusy) return !!U.version;
   updBusy = true;
   updLast = Date.now();
   clearTimeout(updTimer);
@@ -7074,6 +7791,7 @@ async function checkUpdate() {
   try {
     const r: [string, string] | null = ANDROID ? await checkApk() : await tauri.invoke('update_check');
     ok = true;
+    if (!ANDROID) store.set('availableUpdate', r?.[0] || '');
     if (r) { [U.version, U.notes] = r; renderRail(); }
   } catch {}
   updBusy = false;
@@ -7118,31 +7836,84 @@ async function installUpdate(box: HTMLElement, onSkip = () => { box.innerHTML = 
       </div>`);
     $('#updRetry', box).onclick = () => {
       U.version = '';
-      checkUpdate().then(() => installUpdate(box, onSkip));
+      checkUpdate().then(found => found ? installUpdate(box, onSkip) : onSkip());
     };
     $('#updSkip', box).onclick = onSkip;
   }
 }
 
 // ---------- boot ----------
+let bootAttempt = 0;
+let bootRetry = 0;
 function enter() {
-  if (S.token) {
-    $('#root').innerHTML = bootScreen('<div class="status"><span class="spin"></span>Подключаюсь к серверу…</div>');
-    api('/api/me').then(start).catch((err) =>
-      renderAuth(err instanceof NetError ? `${err.message} ${NET_HINT}` : 'Сессия истекла, войдите заново.'));
+  clearTimeout(bootRetry);
+  if (!S.token) {
+    outbox.clear();
+    return renderAuth();
   }
-  else renderAuth();
+  const attempt = ++bootAttempt;
+  const reset = () => {
+    bootAttempt++;
+    clearTimeout(bootRetry);
+    outbox.clear();
+    S.token = '';
+    store.set('token', '');
+    store.set('tokenServer', '');
+    renderAuth();
+  };
+  $('#root').innerHTML = bootScreen('<div class="status"><span class="spin"></span>Подключаемся к серверу…</div><button class="btn lnk" id="change-account">Другой аккаунт</button>');
+  $('#change-account').onclick = reset;
+  const retry = (err: any) => {
+    if (attempt !== bootAttempt) return;
+    if (err.status === 401 || err.status === 403) {
+      reset();
+      return renderAuth(err.status === 401 ? 'Сеанс завершён. Войдите снова.' : err.message);
+    }
+    $('#root').innerHTML = bootScreen(`<div class="boot-error" role="status">${esc(err.message)}</div>
+      <button class="btn" id="retry-login">Повторить подключение</button>
+      <button class="btn lnk" id="change-account">Другой аккаунт</button>`);
+    $('#retry-login').onclick = enter;
+    $('#change-account').onclick = reset;
+    if (navigator.onLine) bootRetry = window.setTimeout(enter, Math.min(30000, 1200 * 2 ** Math.min(attempt, 5)));
+  };
+  if (!navigator.onLine) return retry(new NetError('Нет подключения к сети. Продолжим, когда оно появится.'));
+  api('/api/me', undefined, 8000, 0).then(me => {
+    if (attempt === bootAttempt) {
+      bootAttempt = 0;
+      start(me);
+    }
+  }, retry);
 }
+window.addEventListener('online', () => { if (S.token && !S.me && document.getElementById('retry-login')) enter(); });
 
-(async () => {
-  if (ANDROID) checkUpdate(); // на телефоне не ждём: обновление покажем кнопкой в левой панели
-  else if (tauri && !import.meta.env.DEV) {
-    $('#root').innerHTML = bootScreen('<div class="status"><span class="spin"></span>Проверка обновлений…</div>');
-    const found = await Promise.race([checkUpdate(), new Promise<boolean>((r) => setTimeout(() => r(false), 6000))]);
-    if (found) return installUpdate($('#root'), enter);
+async function boot() {
+  if (!tauri || localPreview || import.meta.env.DEV) return enter();
+  if (ANDROID) {
+    void checkUpdate();
+    return enter();
   }
+
+  const known = store.get('availableUpdate');
+  const checking = checkUpdate();
+  // A previously announced desktop update may install before this session.
+  // Revalidate it through the updater, never trust local storage as a source.
+  if (known && newer(known, __APP_VERSION__) && navigator.onLine) {
+    $('#root').innerHTML = bootScreen('<div class="status"><span class="spin"></span>Проверка обновления…</div>');
+    const found = await Promise.race([checking, new Promise<boolean>(r => setTimeout(() => r(false), 1800))]);
+    if (found) return installUpdate($('#root'), enter);
+    return enter();
+  }
+
+  // Start authentication immediately. A late result only updates the sidebar,
+  // so it cannot take over an active session, call or sign-in form.
   enter();
-})();
+  const starting = document.getElementById('change-account');
+  if (starting && await checking && starting.isConnected && !document.getElementById('retry-login')) {
+    bootAttempt++;
+    return installUpdate($('#root'), enter);
+  }
+}
+void boot();
 
 // только для тестов в dev-сборке
 if (import.meta.env.DEV) (window as any).__st = { C, S, reconnect, onIncoming, ringPlaying: () => !!ringAudio && !ringAudio.paused };

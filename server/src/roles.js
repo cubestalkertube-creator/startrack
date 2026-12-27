@@ -146,7 +146,7 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
 
   function ensureDefaultRole(serverId) {
     const sid = String(serverId || '');
-    if (!sid) throw [400, 'Invalid serverId'];
+    if (!sid) throw [400, 'Выберите сервер'];
     let row = q.getDefault.get(sid);
     if (!row) {
       const id = 'role_' + crypto.randomBytes(8).toString('hex');
@@ -209,27 +209,27 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
 
   function requireMember(serverId, uid) {
     const srv = resolveServer(serverId);
-    if (!srv && !resolveIsMember(serverId, uid)) throw [404, 'Server not found'];
-    if (!resolveIsMember(serverId, uid) && srv?.owner !== uid) throw [404, 'Server not found'];
+    if (!srv && !resolveIsMember(serverId, uid)) throw [404, 'Сервер не найден'];
+    if (!resolveIsMember(serverId, uid) && srv?.owner !== uid) throw [404, 'Сервер не найден'];
   }
 
   function requireManageRoles(serverId, uid) {
     requireMember(serverId, uid);
-    if (!can(serverId, uid, PERMS.MANAGE_ROLES)) throw [403, 'Missing MANAGE_ROLES permission'];
+    if (!can(serverId, uid, PERMS.MANAGE_ROLES)) throw [403, 'Нет прав на управление ролями'];
   }
 
   function parseColor(val) {
     if (val === undefined || val === null || val === '') return '';
     const s = String(val).trim();
     if (!s) return '';
-    if (!HEX_COLOR.test(s)) throw [400, 'Color must be a hex string like #5865F2'];
+    if (!HEX_COLOR.test(s)) throw [400, 'Укажите цвет в формате #5865F2'];
     return s;
   }
 
   function parsePerms(val, fallback = 0) {
     if (val === undefined || val === null) return fallback;
     const n = Number(val);
-    if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) throw [400, 'Invalid permissions bitmask'];
+    if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) throw [400, 'Проверьте список прав'];
     return n & ALL_PERMS;
   }
 
@@ -245,8 +245,8 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
       requireManageRoles(serverId, me.id);
       ensureDefaultRole(serverId);
       const name = String(b?.name ?? '').trim().slice(0, 64);
-      if (!name) throw [400, 'Role name is required'];
-      if (q.countByServer.get(serverId).n >= MAX_ROLES) throw [400, `Maximum ${MAX_ROLES} roles per server`];
+      if (!name) throw [400, 'Введите название роли'];
+      if (q.countByServer.get(serverId).n >= MAX_ROLES) throw [400, `На сервере может быть не больше ${MAX_ROLES} ролей`];
       const color = parseColor(b?.color);
       const permissions = parsePerms(b?.permissions, 0);
       const hoist = b?.hoist ? 1 : 0;
@@ -267,12 +267,12 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
       const roleId = params.roleId;
       requireManageRoles(serverId, me.id);
       const existing = q.getById.get(roleId, serverId);
-      if (!existing) throw [404, 'Role not found'];
+      if (!existing) throw [404, 'Роль не найдена'];
       const isDef = Boolean(existing.is_default);
       let name = existing.name;
       if (!isDef && b?.name !== undefined) {
         name = String(b.name).trim().slice(0, 64);
-        if (!name) throw [400, 'Role name cannot be empty'];
+        if (!name) throw [400, 'Введите название роли'];
       }
       const color = !isDef && b?.color !== undefined ? parseColor(b.color) : existing.color;
       const permissions = b?.permissions !== undefined ? parsePerms(b.permissions, existing.permissions) : existing.permissions;
@@ -292,8 +292,8 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
       const roleId = params.roleId;
       requireManageRoles(serverId, me.id);
       const existing = q.getById.get(roleId, serverId);
-      if (!existing) throw [404, 'Role not found'];
-      if (existing.is_default) throw [400, 'Cannot delete the default @everyone role'];
+      if (!existing) throw [404, 'Роль не найдена'];
+      if (existing.is_default) throw [400, 'Нельзя удалить базовую роль @everyone'];
       q.deleteRoleAssignments.run(roleId);
       q.deleteRole.run(roleId, serverId);
       logAudit(serverId, me.id, 'role_delete', roleId, { name: existing.name });
@@ -305,13 +305,13 @@ export function initRoles({ db, push, pushServer, isMember, getServer, audit } =
       const serverId = params.id;
       const targetUid = Number(params.user);
       requireManageRoles(serverId, me.id);
-      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Invalid user id'];
-      if (!resolveIsMember(serverId, targetUid)) throw [404, 'Member not found'];
-      if (!Array.isArray(b?.roleIds)) throw [400, 'roleIds must be an array'];
+      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Пользователь не найден'];
+      if (!resolveIsMember(serverId, targetUid)) throw [404, 'Участник не найден'];
+      if (!Array.isArray(b?.roleIds)) throw [400, 'Укажите список ролей'];
       const uniqueIds = [...new Set(b.roleIds.map((x) => String(x)))];
       for (const rid of uniqueIds) {
         const r = q.getById.get(rid, serverId);
-        if (!r || r.is_default) throw [400, `Invalid role id: ${rid}`];
+        if (!r || r.is_default) throw [400, `Такой роли на сервере нет`];
       }
       db.exec('BEGIN');
       try {

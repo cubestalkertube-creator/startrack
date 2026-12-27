@@ -77,7 +77,7 @@ function chanOut(row) {
   };
 }
 
-export function initServers({ db, push = () => {}, pub = defaultPub, roles: rolesOpt, decorateMsg, onKickVoice } = {}) {
+export function initServers({ db, push = () => {}, pub = defaultPub, roles: rolesOpt, decorateMsg, decorateMany, findSent, onKickVoice, onDeleteFiles } = {}) {
   const addColumn = (table, col, type) => {
     const info = db.prepare(`PRAGMA table_info(${table})`).all();
     if (info.length && !info.some((c) => c.name === col)) {
@@ -94,6 +94,14 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
       description TEXT NOT NULL DEFAULT '',
       owner INTEGER NOT NULL,
       created INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS server_images (
+      server_id TEXT NOT NULL,
+      slot TEXT NOT NULL,
+      id TEXT UNIQUE NOT NULL,
+      mime TEXT NOT NULL,
+      data BLOB NOT NULL,
+      PRIMARY KEY (server_id, slot)
     );
     CREATE TABLE IF NOT EXISTS server_members (
       server_id TEXT NOT NULL,
@@ -147,6 +155,8 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
   addColumn('messages', 'channel', 'TEXT');
   addColumn('messages', 'reply', 'INTEGER');
   addColumn('messages', 'poll_id', 'TEXT');
+  addColumn('messages', 'client_id', 'TEXT');
+  addColumn('messages', 'album', 'TEXT');
   addColumn('files', 'channel', 'TEXT');
 
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
@@ -214,6 +224,33 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
   const voiceStates = new Map();
   // Slowmode tracker: `${channelId}:${uid}` -> lastSentMs
   const slowmodeLast = new Map();
+  const readImage = db.prepare('SELECT mime, data FROM server_images WHERE id = ?');
+  const dropImage = db.prepare('DELETE FROM server_images WHERE server_id = ? AND slot = ?');
+  const putImage = db.prepare('INSERT INTO server_images(server_id, slot, id, mime, data) VALUES (?, ?, ?, ?, ?)');
+
+  // Keep images out of directory snapshots and WS events. Called inside the
+  // same transaction as the server row so a failed change keeps both images.
+  function saveImage(serverId, slot, raw, previous = '') {
+    if (raw === undefined || raw === previous) return previous;
+    const value = String(raw ?? '').trim();
+    dropImage.run(serverId, slot);
+    if (!value) return '';
+    if (!value.startsWith('data:')) {
+      // Older servers also accepted bare avatar filenames.
+      if (value.length <= 256 && /^[\w.-]+\.(?:jpg|jpeg|png|gif|webp)$/i.test(value)) return value;
+      throw [400, 'Загрузите изображение с устройства'];
+    }
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,([a-z0-9+/]+=*)$/i.exec(value);
+    if (!match) throw [415, 'Поддерживаются изображения PNG, JPEG и WebP'];
+    const mime = match[1].toLowerCase();
+    const data = Buffer.from(match[2], 'base64');
+    if (data.length > (slot === 'icon' ? 100_000 : 500_000)) throw [413, 'Изображение слишком большое'];
+    const magic = { 'image/png': /^\x89PNG\r\n\x1a\n/, 'image/jpeg': /^\xff\xd8\xff/, 'image/webp': /^RIFF....WEBP/s };
+    if (!magic[mime].test(data.subarray(0, 12).toString('latin1'))) throw [415, 'Не удалось прочитать изображение'];
+    const imageId = crypto.randomBytes(16).toString('hex');
+    putImage.run(serverId, slot, imageId, mime, data);
+    return '/api/server-images/' + imageId;
+  }
 
   function getServer(serverId) {
     return q.getServer.get(String(serverId || '')) || null;
@@ -292,8 +329,8 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
       return [];
     }
     const ch = q.getChannel.get(String(channelId || ''));
-    if (!ch || ch.type !== 'voice') throw [404, 'Voice channel not found'];
-    if (!isMember(ch.server_id, uid)) throw [403, 'Not a member of this server'];
+    if (!ch || ch.type !== 'voice') throw [404, 'Голосовой канал не найден'];
+    if (!isMember(ch.server_id, uid)) throw [403, 'Вы не состоите на этом сервере'];
 
     // Leave any other voice channel first
     for (const [cid, map] of [...voiceStates.entries()]) {
@@ -325,9 +362,9 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     return users;
   }
 
-  function canAccessChannel(channelId, uid) {
+  function canAccessChannel(channelId, uid, type) {
     const ch = q.getChannel.get(String(channelId || ''));
-    if (!ch) return false;
+    if (!ch || (type && ch.type !== type)) return false;
     return isMember(ch.server_id, uid);
   }
 
@@ -367,10 +404,10 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
   function addMember(serverId, uid) {
     const srv = getServer(serverId);
-    if (!srv) throw [404, 'Server not found'];
-    if (isBanned(serverId, uid)) throw [403, 'You are banned from this server'];
+    if (!srv) throw [404, 'Сервер не найден'];
+    if (isBanned(serverId, uid)) throw [403, 'Вы заблокированы на этом сервере'];
     if (isMember(serverId, uid)) return { server: getServerView(serverId), alreadyMember: true };
-    if (q.countUserServers.get(uid).n >= MAX_SERVERS_PER_USER) throw [400, `Maximum ${MAX_SERVERS_PER_USER} servers per user`];
+    if (q.countUserServers.get(uid).n >= MAX_SERVERS_PER_USER) throw [400, `Можно состоять не более чем на ${MAX_SERVERS_PER_USER} серверах`];
     const joined = Date.now();
     q.insertMember.run(serverId, uid, '', joined);
     const member = memberView(serverId, { uid, nickname: '', joined });
@@ -381,13 +418,13 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
   function requireServerMember(serverId, uid) {
     const srv = getServer(serverId);
-    if (!srv || !isMember(srv.id, uid)) throw [404, 'Server not found'];
+    if (!srv || !isMember(srv.id, uid)) throw [404, 'Сервер не найден'];
     return srv;
   }
 
   function requirePerm(serverId, uid, perm, name) {
     const srv = requireServerMember(serverId, uid);
-    if (!roles.can(srv.id, uid, perm)) throw [403, `Missing ${name} permission`];
+    if (!roles.can(srv.id, uid, perm)) throw [403, `Недостаточно прав для этого действия`];
     return srv;
   }
 
@@ -400,6 +437,10 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
       text: m.text,
       created: m.created,
       reply: m.reply || null,
+      album: m.album || null,
+      edited: m.edited || null,
+      ...(m.client_id ? { clientId: m.client_id } : {}),
+      ...(m.forwarded_from ? { forwardedFrom: m.forwarded_from } : {}),
       pollId: m.poll_id || null,
       sname: m.sname || '',
       file: m.file
@@ -416,7 +457,57 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
           }
         : null,
     };
-    return decorateMsg ? decorateMsg(base) : base;
+    return base;
+  }
+
+  // Text, uploads and stickers must obey the same membership, role, slowmode and reply checks.
+  function validatePost(me, channelId, reply, retry, file) {
+    const ch = q.getChannel.get(channelId);
+    if (!ch || !isMember(ch.server_id, me.id)) throw [404, 'Канал не найден'];
+    if (ch.type !== 'text') throw [400, 'Это голосовой канал'];
+    if (!roles.can(ch.server_id, me.id, PERMS.SEND_MESSAGES)) throw [403, 'Нет прав на отправку сообщений в канал'];
+    const previous = retry && findSent?.(me, retry, { channel: ch.id, file });
+    if (previous) return { previous };
+    if (ch.slowmode > 0 && !roles.can(ch.server_id, me.id, PERMS.MANAGE_MESSAGES)) {
+      const last = slowmodeLast.get(ch.id + ':' + me.id) || 0;
+      const wait = ch.slowmode * 1000 - (Date.now() - last);
+      if (wait > 0) throw [429, 'Медленный режим. Подождите ' + Math.ceil(wait / 1000) + ' с.'];
+    }
+    let replyId = null;
+    if (reply != null && reply !== '') {
+      replyId = Number(reply);
+      if (!Number.isSafeInteger(replyId) || replyId < 1 ||
+          !db.prepare('SELECT id FROM messages WHERE id = ? AND channel = ?').get(replyId, ch.id)) {
+        throw [400, 'Сообщение для ответа в этом канале не найдено'];
+      }
+    }
+    return { ch, replyId };
+  }
+
+  function recordPost(ch, uid, now = Date.now()) {
+    if (ch.slowmode > 0) slowmodeLast.set(ch.id + ':' + uid, now);
+  }
+
+  function sendChannelMessage(me, channelId, body, file = null, album = null) {
+    const text = String(body.text ?? '').trim();
+    const pollId = body.pollId ? String(body.pollId) : null;
+    if (text.length > MAX_MSG_LEN) throw [400, 'Слишком длинное сообщение'];
+    const { ch, replyId, previous } = validatePost(me, channelId, body.reply, body, file);
+    if (previous) return previous;
+    if (!text && !file && !pollId) throw [400, 'Пустое сообщение'];
+    const now = Date.now();
+    const { lastInsertRowid } = db.prepare(
+      'INSERT INTO messages (sender, recipient, text, created, file, grp, kind, reply, channel, poll_id, album, client_id) VALUES (?, 0, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)'
+    ).run(me.id, text, now, file?.id ?? null, replyId, ch.id, pollId, album, body.clientId ?? null);
+    recordPost(ch, me.id, now);
+    const base = {
+      id: Number(lastInsertRowid), sender: me.id, recipient: 0, channel: ch.id, text, created: now,
+      reply: replyId, pollId, sname: getUserRow(me.id).username, file, album,
+      ...(body.clientId ? { clientId: body.clientId } : {}),
+    };
+    const message = decorateMsg ? decorateMsg(base) : base;
+    pushServer(ch.server_id, { type: 'channel_message', serverId: ch.server_id, channelId: ch.id, msg: message });
+    return message;
   }
 
   const routes = {
@@ -427,11 +518,11 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'POST /api/servers': async (me, b) => {
       const name = String(b?.name ?? '').trim().slice(0, 100);
-      if (!name) throw [400, 'Server name is required'];
+      if (!name) throw [400, 'Введите название сервера'];
       if (q.countUserServers.get(me.id).n >= MAX_SERVERS_PER_USER) {
-        throw [400, `Maximum ${MAX_SERVERS_PER_USER} servers per user`];
+        throw [400, `Можно состоять не более чем на ${MAX_SERVERS_PER_USER} серверах`];
       }
-      const icon = String(b?.icon ?? '').trim().slice(0, 256);
+      const russian = b?.language === 'ru';
       const description = String(b?.description ?? '').trim().slice(0, 500);
       const id = crypto.randomBytes(8).toString('hex');
       const now = Date.now();
@@ -442,12 +533,14 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
       db.exec('BEGIN');
       try {
-        q.insertServer.run(id, name, icon, '', description, me.id, now);
+        const icon = saveImage(id, 'icon', b?.icon);
+        const banner = saveImage(id, 'banner', b?.banner);
+        q.insertServer.run(id, name, icon, banner, description, me.id, now);
         q.insertMember.run(id, me.id, '', now);
-        q.insertCategory.run(textCatId, id, 'Text Channels', 0, now);
-        q.insertCategory.run(voiceCatId, id, 'Voice Channels', 1, now);
-        q.insertChannel.run(genTextId, id, textCatId, 'general', 'text', '', 0, 0, now);
-        q.insertChannel.run(genVoiceId, id, voiceCatId, 'General', 'voice', '', 0, 0, now);
+        q.insertCategory.run(textCatId, id, russian ? 'Текстовые каналы' : 'Text Channels', 0, now);
+        q.insertCategory.run(voiceCatId, id, russian ? 'Голосовые каналы' : 'Voice Channels', 1, now);
+        q.insertChannel.run(genTextId, id, textCatId, russian ? 'общий' : 'general', 'text', '', 0, 0, now);
+        q.insertChannel.run(genVoiceId, id, voiceCatId, russian ? 'Лобби' : 'General', 'voice', '', 0, 0, now);
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
@@ -463,12 +556,19 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'PATCH /api/servers/:id': async (me, b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.MANAGE_SERVER, 'MANAGE_SERVER');
       const name = b?.name !== undefined ? String(b.name).trim().slice(0, 100) : srv.name;
-      if (!name) throw [400, 'Server name cannot be empty'];
-      const icon = b?.icon !== undefined ? String(b.icon ?? '').trim().slice(0, 256) : srv.icon;
-      const banner = b?.banner !== undefined ? String(b.banner ?? '').trim().slice(0, 256) : srv.banner;
+      if (!name) throw [400, 'Введите название сервера'];
       const description = b?.description !== undefined ? String(b.description ?? '').trim().slice(0, 500) : srv.description;
-      q.updateServer.run(name, icon, banner, description, srv.id);
-      recordAudit(srv.id, me.id, 'server_update', srv.id, { name, description });
+      db.exec('BEGIN');
+      try {
+        const icon = saveImage(srv.id, 'icon', b?.icon, srv.icon);
+        const banner = saveImage(srv.id, 'banner', b?.banner, srv.banner);
+        q.updateServer.run(name, icon, banner, description, srv.id);
+        recordAudit(srv.id, me.id, 'server_update', srv.id, { name, description });
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
       const server = getServerView(srv.id);
       pushServer(srv.id, { type: 'server_updated', server });
       return { server };
@@ -476,7 +576,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'DELETE /api/servers/:id': async (me, _b, _url, params) => {
       const srv = requireServerMember(params.id, me.id);
-      if (srv.owner !== me.id) throw [403, 'Only the server owner can delete the server'];
+      if (srv.owner !== me.id) throw [403, 'Удалить сервер может только владелец'];
       const members = q.memberIds.all(srv.id).map((r) => r.uid);
       const channels = q.channelsOf.all(srv.id);
 
@@ -505,6 +605,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
         q.deleteServerBans.run(srv.id);
         q.deleteServerAudit.run(srv.id);
         q.deleteAllMembers.run(srv.id);
+        db.prepare('DELETE FROM server_images WHERE server_id = ?').run(srv.id);
         q.deleteServer.run(srv.id);
         db.exec('COMMIT');
       } catch (err) {
@@ -512,13 +613,14 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
         throw err;
       }
 
+      for (const ch of channels) onDeleteFiles?.(ch.id);
       for (const uid of members) push(uid, { type: 'server_deleted', serverId: srv.id });
       return { ok: true };
     },
 
     'POST /api/servers/:id/leave': async (me, _b, _url, params) => {
       const srv = requireServerMember(params.id, me.id);
-      if (srv.owner === me.id) throw [400, 'Server owner cannot leave; delete the server instead'];
+      if (srv.owner === me.id) throw [400, 'Владелец не может покинуть свой сервер'];
       dropVoiceUser(me.id, srv.id);
       roles.removeMemberRoles(srv.id, me.id);
       q.deleteMember.run(srv.id, me.id);
@@ -540,10 +642,10 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'POST /api/servers/:id/kick': async (me, b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.KICK_MEMBERS, 'KICK_MEMBERS');
       const targetUid = Number(b?.user);
-      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Invalid user id'];
-      if (targetUid === me.id) throw [400, 'Cannot kick yourself'];
-      if (targetUid === srv.owner) throw [403, 'Cannot kick the server owner'];
-      if (!isMember(srv.id, targetUid)) throw [404, 'Member not found'];
+      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Пользователь не найден'];
+      if (targetUid === me.id) throw [400, 'Нельзя исключить себя'];
+      if (targetUid === srv.owner) throw [403, 'Нельзя исключить владельца сервера'];
+      if (!isMember(srv.id, targetUid)) throw [404, 'Участник не найден'];
       dropVoiceUser(targetUid, srv.id);
       roles.removeMemberRoles(srv.id, targetUid);
       q.deleteMember.run(srv.id, targetUid);
@@ -557,9 +659,9 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'POST /api/servers/:id/ban': async (me, b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.BAN_MEMBERS, 'BAN_MEMBERS');
       const targetUid = Number(b?.user);
-      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Invalid user id'];
-      if (targetUid === me.id) throw [400, 'Cannot ban yourself'];
-      if (targetUid === srv.owner) throw [403, 'Cannot ban the server owner'];
+      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Пользователь не найден'];
+      if (targetUid === me.id) throw [400, 'Нельзя заблокировать себя'];
+      if (targetUid === srv.owner) throw [403, 'Нельзя заблокировать владельца сервера'];
       const reason = String(b?.reason ?? '').trim().slice(0, 500);
       const wasMember = isMember(srv.id, targetUid);
       q.upsertBan.run(srv.id, targetUid, me.id, reason, Date.now());
@@ -580,8 +682,8 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'DELETE /api/servers/:id/ban/:user': async (me, _b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.BAN_MEMBERS, 'BAN_MEMBERS');
       const targetUid = Number(params.user);
-      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Invalid user id'];
-      if (!isBanned(srv.id, targetUid)) throw [404, 'Ban not found'];
+      if (!Number.isSafeInteger(targetUid) || targetUid <= 0) throw [400, 'Пользователь не найден'];
+      if (!isBanned(srv.id, targetUid)) throw [404, 'Блокировка не найдена'];
       q.deleteBan.run(srv.id, targetUid);
       recordAudit(srv.id, me.id, 'member_unban', targetUid, null);
       return { ok: true };
@@ -629,8 +731,8 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'POST /api/servers/:id/categories': async (me, b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       const name = String(b?.name ?? '').trim().slice(0, 64);
-      if (!name) throw [400, 'Category name is required'];
-      if (q.countCategories.get(srv.id).n >= MAX_CATEGORIES) throw [400, `Maximum ${MAX_CATEGORIES} categories`];
+      if (!name) throw [400, 'Введите название категории'];
+      if (q.countCategories.get(srv.id).n >= MAX_CATEGORIES) throw [400, `На сервере может быть не больше ${MAX_CATEGORIES} категорий`];
       const defaultPos = (q.maxCatPos.get(srv.id).p ?? -1) + 1;
       const position = b?.position !== undefined && Number.isInteger(Number(b.position)) ? Math.max(0, Number(b.position)) : defaultPos;
       const id = crypto.randomBytes(8).toString('hex');
@@ -643,10 +745,10 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'PATCH /api/categories/:id': async (me, b, _url, params) => {
       const cat = q.getCategory.get(params.id);
-      if (!cat) throw [404, 'Category not found'];
+      if (!cat) throw [404, 'Категория не найдена'];
       requirePerm(cat.server_id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       const name = b?.name !== undefined ? String(b.name).trim().slice(0, 64) : cat.name;
-      if (!name) throw [400, 'Category name cannot be empty'];
+      if (!name) throw [400, 'Введите название категории'];
       const position = b?.position !== undefined && Number.isInteger(Number(b.position)) ? Math.max(0, Number(b.position)) : cat.position;
       q.updateCategory.run(name, position, cat.id);
       const category = catOut(q.getCategory.get(cat.id));
@@ -657,7 +759,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'DELETE /api/categories/:id': async (me, _b, _url, params) => {
       const cat = q.getCategory.get(params.id);
-      if (!cat) throw [404, 'Category not found'];
+      if (!cat) throw [404, 'Категория не найдена'];
       requirePerm(cat.server_id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       q.clearChannelCategory.run(cat.id);
       q.deleteCategory.run(cat.id);
@@ -669,14 +771,14 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     'POST /api/servers/:id/channels': async (me, b, _url, params) => {
       const srv = requirePerm(params.id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       const name = String(b?.name ?? '').trim().slice(0, 64);
-      if (!name) throw [400, 'Channel name is required'];
+      if (!name) throw [400, 'Введите название канала'];
       const type = b?.type === 'voice' ? 'voice' : b?.type === undefined || b?.type === 'text' ? 'text' : null;
-      if (!type) throw [400, "Channel type must be 'text' or 'voice'"];
-      if (q.countChannels.get(srv.id).n >= MAX_CHANNELS) throw [400, `Maximum ${MAX_CHANNELS} channels`];
+      if (!type) throw [400, "Выберите текстовый или голосовой канал"];
+      if (q.countChannels.get(srv.id).n >= MAX_CHANNELS) throw [400, `На сервере может быть не больше ${MAX_CHANNELS} каналов`];
       let categoryId = null;
       if (b?.categoryId) {
         const cat = q.getCategory.get(String(b.categoryId));
-        if (!cat || cat.server_id !== srv.id) throw [400, 'Invalid categoryId'];
+        if (!cat || cat.server_id !== srv.id) throw [400, 'Выберите категорию'];
         categoryId = cat.id;
       }
       const topic = String(b?.topic ?? '').trim().slice(0, 500);
@@ -692,10 +794,10 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'PATCH /api/channels/:id': async (me, b, _url, params) => {
       const ch = q.getChannel.get(params.id);
-      if (!ch) throw [404, 'Channel not found'];
+      if (!ch) throw [404, 'Канал не найден'];
       requirePerm(ch.server_id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       const name = b?.name !== undefined ? String(b.name).trim().slice(0, 64) : ch.name;
-      if (!name) throw [400, 'Channel name cannot be empty'];
+      if (!name) throw [400, 'Введите название канала'];
       const topic = b?.topic !== undefined ? String(b.topic ?? '').trim().slice(0, 500) : ch.topic;
       let categoryId = ch.category_id;
       if (b?.categoryId !== undefined) {
@@ -703,7 +805,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
           categoryId = null;
         } else {
           const cat = q.getCategory.get(String(b.categoryId));
-          if (!cat || cat.server_id !== ch.server_id) throw [400, 'Invalid categoryId'];
+          if (!cat || cat.server_id !== ch.server_id) throw [400, 'Выберите категорию'];
           categoryId = cat.id;
         }
       }
@@ -720,7 +822,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'DELETE /api/channels/:id': async (me, _b, _url, params) => {
       const ch = q.getChannel.get(params.id);
-      if (!ch) throw [404, 'Channel not found'];
+      if (!ch) throw [404, 'Канал не найден'];
       requirePerm(ch.server_id, me.id, PERMS.MANAGE_CHANNELS, 'MANAGE_CHANNELS');
       const map = voiceStates.get(ch.id);
       if (map) {
@@ -733,6 +835,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
         db.prepare('DELETE FROM messages WHERE channel = ?').run(ch.id);
       }
       q.deleteChannel.run(ch.id);
+      onDeleteFiles?.(ch.id);
       recordAudit(ch.server_id, me.id, 'channel_delete', ch.id, { name: ch.name });
       pushServer(ch.server_id, { type: 'channel_deleted', serverId: ch.server_id, channelId: ch.id });
       return { ok: true };
@@ -740,7 +843,7 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
 
     'GET /api/channels/:id/messages': async (me, _b, url, params) => {
       const ch = q.getChannel.get(params.id);
-      if (!ch || !isMember(ch.server_id, me.id)) throw [404, 'Channel not found'];
+      if (!ch || !isMember(ch.server_id, me.id)) throw [404, 'Канал не найден'];
       if (!hasTable('messages')) return { messages: [] };
       const beforeParam = url?.searchParams?.get('before');
       const before = beforeParam ? Number(beforeParam) : Number.MAX_SAFE_INTEGER;
@@ -759,81 +862,14 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
         LIMIT ?
       `;
       const rows = db.prepare(sql).all(ch.id, Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER, limit).reverse();
-      return { messages: rows.map(formatMsgRow) };
+      const messages = rows.map(formatMsgRow);
+      return { messages: decorateMany ? decorateMany(messages, me.id) : decorateMsg ? messages.map(m => decorateMsg(m)) : messages };
     },
 
     'POST /api/channels/:id/messages': async (me, b, _url, params) => {
-      const ch = q.getChannel.get(params.id);
-      if (!ch || !isMember(ch.server_id, me.id)) throw [404, 'Channel not found'];
-      if (ch.type !== 'text') throw [400, 'Cannot send text messages to a voice channel'];
-      if (!roles.can(ch.server_id, me.id, PERMS.SEND_MESSAGES)) throw [403, 'Missing SEND_MESSAGES permission'];
-
-      const text = String(b?.text ?? '').trim();
-      const fileId = b?.file ? String(b.file) : null;
-      const pollId = b?.pollId ? String(b.pollId) : null;
-      if (!text && !fileId && !pollId) throw [400, 'Message cannot be empty'];
-      if (text.length > MAX_MSG_LEN) throw [400, `Message too long (max ${MAX_MSG_LEN} chars)`];
-
-      // Slowmode check (bypassed by MANAGE_MESSAGES / ADMIN / owner)
-      if (ch.slowmode > 0 && !roles.can(ch.server_id, me.id, PERMS.MANAGE_MESSAGES)) {
-        const key = `${ch.id}:${me.id}`;
-        const last = slowmodeLast.get(key) || 0;
-        const elapsed = Date.now() - last;
-        const waitMs = ch.slowmode * 1000 - elapsed;
-        if (waitMs > 0) {
-          throw [429, `Slowmode active: wait ${Math.ceil(waitMs / 1000)}s`];
-        }
-      }
-
-      let replyId = null;
-      if (b?.reply !== undefined && b?.reply !== null && b?.reply !== '') {
-        const rid = Number(b.reply);
-        if (!Number.isSafeInteger(rid) || rid <= 0) throw [400, 'Invalid reply message id'];
-        const target = db.prepare('SELECT id, channel FROM messages WHERE id = ?').get(rid);
-        if (!target || target.channel !== ch.id) throw [400, 'Reply target not found in this channel'];
-        replyId = target.id;
-      }
-
-      const now = Date.now();
-      const { lastInsertRowid } = db.prepare(
-        'INSERT INTO messages (sender, recipient, text, created, file, grp, kind, reply, channel, poll_id) VALUES (?, 0, ?, ?, ?, NULL, NULL, ?, ?, ?)'
-      ).run(me.id, text, now, fileId, replyId, ch.id, pollId);
-
-      if (ch.slowmode > 0) slowmodeLast.set(`${ch.id}:${me.id}`, now);
-
-      const u = getUserRow(me.id);
-      let fileRow = null;
-      if (fileId && hasTable('files')) {
-        fileRow = db.prepare('SELECT * FROM files WHERE id = ?').get(fileId);
-      }
-      const message = formatMsgRow({
-        id: Number(lastInsertRowid),
-        sender: me.id,
-        recipient: 0,
-        channel: ch.id,
-        text,
-        created: now,
-        reply: replyId,
-        poll_id: pollId,
-        sname: u.username,
-        file: fileId,
-        fname: fileRow?.name,
-        fsize: fileRow?.size,
-        ftype: fileRow?.type,
-        fw: fileRow?.w,
-        fh: fileRow?.h,
-        fgif: fileRow?.gif,
-        fmedia: fileRow?.media,
-        fduration: fileRow?.duration,
-      });
-
-      pushServer(ch.server_id, {
-        type: 'channel_message',
-        serverId: ch.server_id,
-        channelId: ch.id,
-        msg: message,
-      });
-      return { message };
+      // Only the authenticated binary upload path can attach a file.
+      if (b.file) throw [400, 'Отправьте файл через загрузку вложений'];
+      return { message: sendChannelMessage(me, params.id, b) };
     },
   };
 
@@ -853,12 +889,16 @@ export function initServers({ db, push = () => {}, pub = defaultPub, roles: role
     isMember,
     isBanned,
     canAccessChannel,
+    validatePost,
+    recordPost,
+    sendChannelMessage,
     setVoiceState,
     getVoiceStates,
     dropVoiceUser,
     addMember,
     getServer,
     getServerView,
+    getImage: id => readImage.get(id),
     recordAudit,
   };
 }

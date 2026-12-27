@@ -52,11 +52,12 @@ fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
 
 #[cfg(desktop)]
 fn desktop() {
+    let preview = std::env::args().any(|a| a == "--local-preview");
     let builder = tauri::Builder::default();
     // Повторный запуск показывает уже открытое окно (вторая копия с другими аргументами WebView2 упала бы).
     // В debug выключено, чтобы для тестов можно было открыть два окна.
     #[cfg(not(debug_assertions))]
-    let builder = if std::env::args().any(|a| a == "--local-preview") { builder } else { builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+    let builder = if preview { builder } else { builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.unminimize();
             let _ = w.show();
@@ -88,22 +89,22 @@ fn desktop() {
             tray::set_autostart,
             login_window
         ])
-        .setup(|app| {
-            // Домены сервера направляем на локальный обход VPN (или хотя бы прямо на IP, минуя DNS)
-            let target = tauri::async_runtime::block_on(bypass::start());
-            let rules = bypass::DOMAINS
-                .iter()
-                .map(|d| format!("MAP {d} {target}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            // фоновые ограничения Chromium выключены: окно в трее продолжает принимать сообщения и звонки
-            #[allow(unused_mut)]
-            let mut args = format!(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-                 --hide-screenshare-notification \
+        .setup(move |app| {
+            // Звонки и уведомления продолжают работать в фоне. Выбор источника
+            // и индикатор демонстрации остаются под контролем WebView2.
+            let mut args = String::from(
+                "--disable-features=msWebOOUI,msPdfOOUI \
                  --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
-                 --autoplay-policy=no-user-gesture-required --host-resolver-rules=\"{rules}\""
+                 --autoplay-policy=no-user-gesture-required"
             );
+            if !preview {
+                let target = tauri::async_runtime::block_on(bypass::start());
+                let rules = bypass::DOMAINS.iter()
+                    .map(|d| format!("MAP {d} {target}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                args.push_str(&format!(" --host-resolver-rules=\"{rules}\""));
+            }
             // отладка WebView2 через CDP только в debug-сборке (порт задаёт STARTRACK_DEBUG_PORT)
             #[cfg(debug_assertions)]
             if let Ok(port) = std::env::var("STARTRACK_DEBUG_PORT") {
@@ -114,12 +115,22 @@ fn desktop() {
             // при входе в Windows запускаемся сразу в трей
             let hidden = std::env::args().any(|a| a == tray::AUTOSTART_ARG);
             app.manage(BrowserArgs(args.clone()));
-            let preview = std::env::args().any(|a| a == "--local-preview");
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default());
             let window = if preview {
                 let token = std::env::var("STARTRACK_PREVIEW_TOKEN").unwrap_or_default();
-                let script = format!("localStorage.setItem('server','http://127.0.0.1:18080');localStorage.setItem('mascot','0');{}",
-                    if token.is_empty() { String::new() } else { format!("localStorage.setItem('token',{});", serde_json::to_string(&token).unwrap()) });
+                let script = format!(r#"
+                    if (window === window.top && ['tauri.localhost', 'localhost', '127.0.0.1'].includes(location.hostname)) {{
+                        window.__STARTRACK_LOCAL_PREVIEW__ = true;
+                        const server = 'http://127.0.0.1:18080';
+                        const token = {};
+                        localStorage.setItem('server', server);
+                        localStorage.setItem('mascot', '0');
+                        if (token || localStorage.getItem('tokenServer') !== server) {{
+                            localStorage.setItem('token', token);
+                            localStorage.setItem('tokenServer', server);
+                        }}
+                    }}
+                "#, serde_json::to_string(&token).unwrap());
                 window.data_directory(app.path().app_local_data_dir()?.join("preview-webview"))
                     .initialization_script(script)
             } else { window };
@@ -134,14 +145,10 @@ fn desktop() {
                 .disable_drag_drop_handler()
                 .on_download(download::on_download)
                 .build()?;
-            #[cfg(windows)]
-            {
-                allow_media(&win);
-                hide_screenshare_bar();
-            }
-            if preview { let _ = win.set_title("Startrack — локальная проверка 0.1.31"); }
-            // без значка в трее (нет Проводника и т.п.) приложение всё равно должно открыться
-            if let Err(e) = tray::init(app.handle(), &win) {
+            if preview {
+                let _ = win.set_title(&format!("Startrack {} — локальная проверка", env!("CARGO_PKG_VERSION")));
+            } else if let Err(e) = tray::init(app.handle(), &win) {
+                // Приложение должно открываться и без доступного системного трея.
                 eprintln!("tray: {e}");
             }
             Ok(())
@@ -226,90 +233,4 @@ fn route_adapter(ip: String) -> Option<String> {
         let _ = ip;
         None
     }
-}
-
-// Микрофон/камера/захват экрана разрешаем сразу, без системного вопроса WebView2
-#[cfg(windows)]
-fn allow_media(win: &tauri::WebviewWindow) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_STATE_ALLOW;
-    use webview2_com::PermissionRequestedEventHandler;
-    let _ = win.with_webview(|wv| unsafe {
-        let Ok(core) = wv.controller().CoreWebView2() else { return };
-        let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
-            if let Some(args) = args {
-                args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
-            }
-            Ok(())
-        }));
-        let mut token = 0i64;
-        let _ = core.add_PermissionRequested(&handler, &mut token);
-    });
-}
-
-// Скрывает системную плашку Chromium/WebView2 «tauri.localhost предоставляет доступ к вашему экрану»
-#[cfg(windows)]
-fn hide_screenshare_bar() {
-    std::thread::spawn(|| {
-        type HWND = isize;
-        type BOOL = i32;
-        type LPARAM = isize;
-
-        #[link(name = "user32")]
-        extern "system" {
-            fn EnumWindows(lpEnumFunc: unsafe extern "system" fn(HWND, LPARAM) -> BOOL, lParam: LPARAM) -> BOOL;
-            fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
-            fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
-            fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
-            fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> BOOL;
-            fn IsWindowVisible(hWnd: HWND) -> BOOL;
-        }
-
-        unsafe extern "system" fn enum_cb(hwnd: HWND, _: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut class_buf = [0u16; 128];
-            let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), 128);
-            if len <= 0 {
-                return 1;
-            }
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if !class_name.starts_with("Chrome_WidgetWin") {
-                return 1;
-            }
-
-            let mut text_buf = [0u16; 512];
-            let tlen = GetWindowTextW(hwnd, text_buf.as_mut_ptr(), 512);
-            if tlen <= 0 {
-                return 1;
-            }
-            let text = String::from_utf16_lossy(&text_buf[..tlen as usize]).to_lowercase();
-            // В русской локализации: "http://tauri.localhost предоставляет доступ к вашему экрану."
-            // В английской локализации: "http://tauri.localhost is sharing your screen."
-            let is_screenshare_bar = text.contains("предоставляет доступ к вашему экрану")
-                || text.contains("is sharing your screen")
-                || (text.contains("tauri.localhost") && (text.contains("экран") || text.contains("screen") || text.contains("доступ") || text.contains("sharing")));
-
-            if is_screenshare_bar {
-                ShowWindow(hwnd, 0 /* SW_HIDE */);
-                SetWindowPos(
-                    hwnd,
-                    0,
-                    -32000,
-                    -32000,
-                    0,
-                    0,
-                    0x0001 /* SWP_NOSIZE */ | 0x0002 /* SWP_NOMOVE */ | 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */ | 0x0080 /* SWP_HIDEWINDOW */,
-                );
-            }
-            1
-        }
-
-        loop {
-            unsafe {
-                EnumWindows(enum_cb, 0);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-    });
 }

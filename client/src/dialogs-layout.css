@@ -1,0 +1,122 @@
+/* Constrain the grid tracks as well as the dialog. A long name or a wide
+   form field must never move the dismiss and submit actions off screen. */
+.dlg-bg, .sticker-overlay, .tp-modal-backdrop {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr);
+  overscroll-behavior: contain;
+}
+.dlg-bg .dlg {
+  min-width: 0;
+  max-width: 100%;
+  max-height: min(100%,calc(100dvh - 24px));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  border-radius: 16px;
+}
+.dlg > *, .gset-body > *, .gset-sec > *, .gset-icon-btns, .tp-field, .tp-modal-body { min-width: 0; }
+.dlg :is(input,select,textarea) { min-width: 0; max-width: 100%; }
+.dlg p { color: var(--muted); }
+.dlg-btns, .gset-icon-btns .row, .gset-danger, .gset-save-row, .tp-poll-foot { flex-wrap: wrap; }
+.dlg .btn, .tp-modal-foot .btn { height: auto; min-height: 38px; padding-block: 8px; white-space: normal; }
+.dlg .btn.sm { min-height: 32px; padding-block: 6px; }
+.gset-head, .gset-tabs, .tp-modal-head, .tp-modal-foot, .tp-drawer-head, .tp-composer { flex: none; }
+.gset-head > button { flex: none; }
+.gset-tabs button { flex: none; }
+.gset-body, .tp-modal-body, .tp-thread-msgs { min-height: 0; overscroll-behavior: contain; }
+.emo-pop, .gif-pop, .sticker-picker, .t-menu, .tp-threads-pop, .tp-poll-modal, .tp-drawer {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--line2);
+}
+.gif-pop, .emo-pop, .t-menu, .tp-threads-pop {
+  max-height: calc(100dvh - 16px);
+  max-width: calc(100vw - 16px);
+  border-radius: 14px;
+}
+.gp-empty { min-height: min-content; padding: 16px; }
+.t-menu { overflow-y: auto; }
+.t-menu button { height: auto; min-height: 36px; padding-block: 7px; border-radius: 8px; }
+.t-menu button[hidden] { display: none; }
+.t-menu button:hover, .t-menu button:focus-visible { background: var(--hover); color: var(--head); }
+.t-menu .danger:is(:hover,:focus-visible) { color: #ff7a90; background: #e44a6919; }
+:root[data-theme-mode="light"] .t-menu button.danger { color: #aa2344; }
+.tp-poll-modal { max-width: 100%; max-height: min(100%,calc(100dvh - 24px)); }
+.tp-poll-card, .tp-thread-badge, .tp-drawer, .tp-parent-msg { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.tp-poll-foot, .tp-poll-meta { gap: 7px; }
+.tp-poll-opt-text, .tp-thread-badge-cta { min-width: 0; }
+.tp-thread-badge-cta { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.tp-thread-badge-count { flex: none; }
+.tp-add-opt, .tp-poll-close-btn, .tp-thread-badge-count { color: var(--brand-ink); }
+.tp-poll-modal :is(input,textarea,select) { color: var(--head); }
+.tp-poll-modal :is(input,textarea)::placeholder { color: var(--muted); }
+.tp-poll-modal .tp-opt-del { flex: none; }
+.tp-poll-card .tp-poll-opt { height: auto; min-height: 42px; }
+.tp-poll-q, .tp-poll-opt-text, .tp-thread-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tp-drawer { max-height: 100dvh; }
+.ux-inbox-pop .ux-inbox-card { flex: none; gap: 9px; padding: 12px; }
+.ux-inbox-card-meta { flex: 1; }
+.ux-inbox-card-meta span { flex: 1; }
+.ux-inbox-card-meta b { max-width: 55%; }
+.ux-inbox-card-head time { margin-left: auto; color: var(--muted); font-size: 11px; }
+.ux-inbox-card .ux-inbox-actions { justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
+.ux-inbox-card .ux-inbox-btn { min-height: 32px; white-space: normal; font-size: 12px; }
+@media (max-width: 1180px) {
+  .app:has(.srch-cancel) .srch-panel [data-srch-close] { display: none; }
+}
+@media (pointer: coarse), (max-width: 760px) {
+  .message-menu button { min-height: 41px; }
+  .gset-mem-top { flex-wrap: wrap; }
+  .gset-mem-top input { flex-basis: 130px; }
+}
+@media (max-width: 580px) {
+  .gp-top .btn { flex: none; white-space: nowrap; }
+  .gp-top { padding: 10px; font-size: 14px; }
+  .dlg-bg, .tp-modal-backdrop { padding: 12px; }
+  .dlg-bg.gset-dlg .dlg { max-height: calc(100dvh - 24px); }
+  .gset-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 8px; gap: 4px; }
+  .gset-tabs button { min-height: 38px; font-size: 13px; padding: 8px 4px; white-space: normal; border: none; border-radius: 9px; }
+  .gset-tabs button.sel { color: var(--brand-ink); background: color-mix(in srgb, var(--accent) 17%, transparent); }
+  .gset-head, .gset-body { padding: 12px 14px; }
+  .gset-head-title h3 { font-size: 16px; }
+  .gset-icon-row { gap: 12px; }
+  .gset-mem-row { padding: 6px; gap: 7px; }
+  .gset-sec .btn { max-width: 100%; }
+  .tp-modal-head, .tp-modal-foot { padding: 12px 14px; }
+  .tp-modal-body { padding: 12px 14px; }
+  .tp-modal-foot .btn { padding-inline: 12px; }
+  .tp-poll-card { padding: 12px; }
+  .tp-poll-foot { justify-content: space-between; }
+  .tp-thread-badge-cta { max-width: 38vw; }
+}
+@media (max-height: 480px) {
+  .dlg-bg, .tp-modal-backdrop { padding-block: 8px; }
+  .tp-modal-head, .tp-modal-foot, .gset-head { padding-block: 7px; }
+  .tp-poll-modal, .dlg-bg.gset-dlg .dlg { max-height: calc(100dvh - 16px); }
+}
+
+.message-forwarded {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  margin: 2px 0 3px;
+}
+.mep-fwd-preview { overflow-wrap: anywhere; }
+.mep-fwd-row .mep-fwd-send { min-height: 36px; }
+.tp-drawer [hidden] { display: none !important; }
+
+.msg .md-body { color: var(--text); white-space: pre-wrap; min-width: 0; }
+.msg .md-body :is(ul, blockquote, .md-codeblock) { white-space: normal; }
+.mep-editor .mep-editor-hint { flex-wrap: wrap; gap: 8px; }
+.mep-editor-hint [data-ed] { padding: 6px 8px; font-size: 13px; color: var(--brand-ink); }
+.mep-editor-hint [data-ed=cancel] { color: var(--muted); }
+.mep-editor-hint [data-ed]:hover { background: var(--hover); text-decoration: none; }
+.mep-editor-hint [data-ed] span { font-weight: 400; font-size: 12px; }
+@media (pointer: coarse), (max-width: 760px) {
+  .mep-editor textarea { font-size: 16px; max-height: 33dvh; }
+  .mep-editor-hint [data-ed] { min-height: 38px; background: var(--hover); padding: 8px 12px; border-radius: 8px; }
+  .mep-editor-hint [data-ed] span { display: none; }
+}

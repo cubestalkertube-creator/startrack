@@ -1,0 +1,86 @@
+/* Always keep call controls visible, including in landscape and split windows. */
+#call {
+  --call-surface: #10121d;
+  --ring: var(--call-surface);
+  background: var(--call-surface);
+  height: 52dvh;
+  min-height: min(240px, 41dvh);
+  padding: 6px 16px 13px;
+  border-bottom: 1px solid var(--line);
+  gap: 8px;
+}
+#call:fullscreen, #call.full { padding-bottom: calc(12px + var(--safe-b)); }
+#call.voice-only [data-act="callfull"] { display: none; }
+#calltop { gap: 9px; min-width: 0; min-height: 34px; flex: none; }
+#calltop .cst { font-size: 13px; font-weight: 580; color: #eef0fa; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+#calltop .cst::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #efb053; }
+#calltop .connected::before { background: #47d9a8; }
+#netst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a8aec7; }
+.call-view { margin-left: auto; display: flex; gap: 3px; flex: none; }
+#call .cbtn {
+  width: 44px; height: 42px; display: flex; justify-content: center; align-items: center;
+  flex: none; border-radius: 11px; color: #e0e3f1; background: #282b3c; transition: background .15s;
+}
+#call .cbtn > span { display: none; }
+#call .call-view .cbtn { background: transparent; width: 35px; height: 35px; color: #c2c7db; }
+#call .cbtn:is(.selected, [aria-expanded=true]) { background: #42376f; color: #dfd5ff; }
+#call .cbtn:hover { background: #3c4057; color: white; }
+#call .cbtn.off { color: #ff8698; background: #462536; }
+#call .cbtn.on { background: #6252c8; color: #fff; }
+#call .cbtn.hang { width: 60px; background: #d83752; color: white; margin-left: 4px; }
+#call .cbtn.hang:hover { background: #bf203d; }
+#call .cbtn:disabled { opacity: .5; }
+#call .cbtn.hang .ic { width: 24px; height: 24px; }
+#call #talk-btn { border: 1px solid #9d91ef; color: #cdc6ff; touch-action: none; }
+#call #talk-btn.on { background: #3bcf9d; color: #0b2825; border-color: transparent; }
+#call .cgroup { gap: 5px; background: none; border: none; padding: 0; align-items: center; }
+#cctl { min-height: 42px; gap: 12px; flex-wrap: nowrap; margin-top: 3px; }
+#call .call-option-camera, #call [data-act=call-more] { display: none; }
+#call.compact-controls [data-act=call-more] { display: flex; }
+#call.compact-controls #cctl, #call.compact-controls .cgroup { gap: clamp(4px, 1vw, 8px); }
+#call.compact-controls .cgroup .cbtn, #call.compact-controls #cctl > .cbtn:not(.hang) { width: clamp(40px, 11vw, 46px); }
+#call.compact-controls #cctl:has(#talk-btn) .cgroup .cbtn { width: clamp(35px, 10vw, 44px); }
+#call.compact-controls .hang { width: clamp(48px, 14vw, 60px); }
+#call.compact-controls #call-options { display: none; }
+#call.compact-controls #call-options.expanded {
+  display: flex; flex-direction: column; position: fixed; gap: 2px; width: min(288px, calc(100vw - 20px));
+  max-height: calc(100dvh - 24px - var(--safe-b)); overflow: auto; padding: 7px; border: 1px solid var(--line2);
+  background: var(--panel); border-radius: 14px; z-index: 32; box-shadow: 0 14px 50px #0006;
+}
+#call.compact-controls #call-options.expanded .cbtn {
+  display: flex; background: none; width: 100%; height: 43px; justify-content: flex-start;
+  gap: 12px; color: var(--text); padding: 0 12px;
+}
+#call.compact-controls #call-options.expanded .cbtn span { display: block; }
+#call.compact-controls #call-options.expanded .cbtn:is(:hover, .selected, .on) { background: var(--sel); color: var(--head); }
+#call .tile { border-radius: 13px; }
+#call .tile .t-mute { flex: none; }
+#voicebar:not([hidden]) + .userbar { border-radius: 0 0 13px 13px; }
+#voicebar { background: var(--ub); border-radius: 13px 13px 0 0; }
+.incoming {
+  background: var(--panel); width: min(308px, calc(100vw - 24px)); max-height: calc(100dvh - 28px - var(--safe-t));
+  overflow-y: auto; text-align: center; overflow-wrap: anywhere; border-radius: 20px; padding: 28px 18px 22px;
+}
+.incoming > span { font-size: 13px; }
+.incoming b { max-width: 100%; }
+.incoming .row { margin-top: 20px; }
+.incoming .rbtn { flex: none; width: 56px; height: 56px; }
+.ce-pop { max-width: calc(100vw - 20px); max-height: calc(100dvh - 20px); overflow-y: auto; }
+.ce-dev-name, .ce-stat-v { overflow-wrap: anywhere; }
+.ce-bind-row { flex-wrap: wrap; }
+@media (max-width: 760px), (max-width: 1000px) and (max-height: 520px) {
+  #call { padding: 3px 9px 10px; height: 43dvh; gap: 6px; }
+  #calltop { padding-left: 6px; }
+  .incoming { top: calc(var(--safe-t) + 14px); }
+}
+@media (max-height: 500px) {
+  #call { min-height: 0; height: min(52dvh, calc(100dvh - 150px)); max-height: calc(100dvh - 150px); padding: 1px 10px 6px; gap: 3px; }
+  #call.full { max-height: none; }
+  #cctl { margin-top: 2px; }
+  #call .cbtn { height: 37px; }
+  .incoming { top: calc(var(--safe-t) + 12px); }
+}
+@media (max-height: 340px) {
+  #call:not(.full):not(:fullscreen) #stage { display: none; }
+  #call:not(.full):not(:fullscreen) { height: auto !important; min-height: 90px; }
+}

@@ -7,6 +7,8 @@ type Opts = {
   ic(name: string, size?: number): string;
   toast(s: string): void;
   share(command: string): boolean;
+  onEnter(): void;
+  onReturn(): void;
 };
 let O: Opts;
 let selected: App | null = null;
@@ -103,6 +105,7 @@ function room() {
   document.querySelector('[data-act="apps"]')?.classList.add('sel');
   let box = document.getElementById('app-room');
   if (!box) {
+    O.onEnter();
     box = document.createElement('section'); box.id = 'app-room';
     document.querySelector('.main > .body')!.before(box);
     box.addEventListener('click', (e) => {
@@ -114,18 +117,23 @@ function room() {
   return box;
 }
 function heading(title: string, subtitle: string, buttons = '') {
-  return `<header class="activity-head"><button class="ibtn" data-app-action="close" title="Вернуться к беседе">${O.ic('arrowOut', 20)}</button><span class="app-symbol">${O.ic('code', 22)}</span><div><b>${O.esc(title)}</b><small>${O.esc(subtitle)}</small></div>${buttons}</header>`;
+  return `<header class="activity-head">
+    <button class="ibtn" data-app-action="close" title="Назад" aria-label="Назад">${O.ic('arrowOut', 20)}</button>
+    <span class="app-symbol">${O.ic('code', 22)}</span>
+    <div><b title="${O.esc(title)}">${O.esc(title)}</b><small>${O.esc(subtitle)}</small></div>
+    ${buttons ? `<nav class="app-actions" aria-label="Действия с приложением">${buttons}</nav>` : ''}
+  </header>`;
 }
 export async function openApps() {
   const seq = ++request;
   selected = null;
   const box = room();
-  box.innerHTML = heading('Мои приложения', 'Создавай с помощником. Делись в любой беседе.') + '<div class="apps-content muted">Загружаю приложения…</div>';
+  box.innerHTML = heading('Мои приложения', 'Черновики и опубликованные приложения') + '<div class="apps-content muted">Загружаю приложения…</div>';
   try {
     const { apps } = await O.api('/api/apps');
     if (seq !== request || !box.isConnected) return;
-    box.innerHTML = heading('Мои приложения', 'Черновики видны тебе. Опубликованные приложения доступны по команде.', '<button class="btn sm sec" data-app-action="import">Загрузить HTML</button>')
-      + `<div class="apps-content"><div class="apps-grid">${(apps as App[]).map((a) => `<article class="app-library-card"><span class="app-status ${a.published ? 'published' : ''}">${a.published ? 'Опубликовано' : 'Черновик'}</span><h3>${O.esc(a.name)}</h3><p>${O.esc(a.description || 'HTML-приложение')}</p><code>/app ${O.esc(a.slug)}</code><div><button class="btn sm ${a.published ? 'sec' : ''}" data-app-action="open" data-id="${a.id}">${a.published ? 'Открыть' : 'Предпросмотр'}</button>${a.published ? `<button class="btn sm" data-app-action="share" data-slug="${O.esc(a.slug)}">В чат</button>` : ''}<button class="ibtn" data-app-action="delete" data-id="${a.id}" title="Удалить">${O.ic('trash', 16)}</button></div></article>`).join('') || '<div class="apps-empty"><h3>Твои идеи станут приложениями</h3><p>Попроси помощника: «Создай HTML-игру змейка». Здесь появится черновик с предпросмотром и кнопкой публикации.</p><p>Или загрузи свой самодостаточный HTML-файл.</p></div>'}</div></div>`;
+    box.innerHTML = heading('Мои приложения', 'Черновики видны только вам', '<button class="btn sm sec" data-app-action="import">Загрузить HTML</button>')
+      + `<div class="apps-content"><div class="apps-grid">${(apps as App[]).map((a) => `<article class="app-library-card"><span class="app-status ${a.published ? 'published' : ''}">${a.published ? 'Опубликовано' : 'Черновик'}</span><h3>${O.esc(a.name)}</h3><p>${O.esc(a.description || 'HTML-приложение')}</p><code>/app ${O.esc(a.slug)}</code><div><button class="btn sm ${a.published ? 'sec' : ''}" data-app-action="open" data-id="${a.id}">${a.published ? 'Открыть' : 'Предпросмотр'}</button>${a.published ? `<button class="btn sm" data-app-action="share" data-slug="${O.esc(a.slug)}">В чат</button>` : ''}<button class="ibtn" data-app-action="delete" data-id="${a.id}" title="Удалить">${O.ic('trash', 16)}</button></div></article>`).join('') || '<div class="apps-empty"><h3>Здесь появятся ваши приложения</h3><p>Загрузите HTML-файл или попросите помощника создать приложение. До публикации черновик виден только вам.</p></div>'}</div></div>`;
   } catch (err) {
     if (seq === request) box.innerHTML = heading('Мои приложения', 'Startrack') + `<div class="apps-content"><p>Не удалось загрузить приложения: ${O.esc((err as Error).message)}</p><button class="btn sm sec" data-app-action="library">Повторить</button></div>`;
   }
@@ -137,7 +145,7 @@ export async function openApp(id: string) {
     const a: App = await O.api('/api/apps/view?id=' + encodeURIComponent(id));
     if (seq !== request || !box.isConnected) return;
     selected = a;
-    box.innerHTML = heading(a.name, a.published ? `/app ${a.slug}` : 'Предпросмотр · видно только тебе',
+    box.innerHTML = heading(a.name, a.published ? `/app ${a.slug}` : 'Личный черновик',
       `<button class="btn sm sec" data-app-action="library">Мои приложения</button><button class="ibtn" data-app-action="reload" title="Перезапустить">${O.ic('play', 18)}</button>${a.published ? '<button class="btn sm" data-app-action="share-current">В чат</button>' : '<button class="btn sm" data-app-action="publish">Опубликовать</button>'}`)
       + (a.published ? '' : `<form class="app-publish-form"><label>Название <input name="name" maxlength="60" value="${O.esc(a.name)}" required></label><span>После публикации появится команда для отправки друзьям.</span></form>`)
       + '<div class="app-preview"></div>';
@@ -163,7 +171,7 @@ export async function saveHtmlApp(html: string, name = 'Новое прилож�
 }
 async function action(b: HTMLElement) {
   switch (b.dataset.appAction) {
-    case 'close': resetApps(); return;
+    case 'close': resetApps(); O.onReturn(); return;
     case 'library': return openApps();
     case 'open': return openApp(b.dataset.id!);
     case 'reload': if (selected) return openApp(selected.id); return;
@@ -173,7 +181,7 @@ async function action(b: HTMLElement) {
       if (!selected || b.hasAttribute('disabled')) return;
       const a = selected;
       const name = room().querySelector<HTMLInputElement>('[name="name"]')?.value.trim();
-      if (!name) return O.toast('Укажи название приложения');
+      if (!name) return O.toast('Введите название приложения');
       b.setAttribute('disabled', '');
       try { await O.api('/api/apps/publish', { id: a.id, name }); O.toast('Опубликовано. Теперь приложение можно отправить в чат'); await openApp(a.id); }
       finally { b.removeAttribute('disabled'); }
@@ -196,6 +204,6 @@ async function action(b: HTMLElement) {
   }
 }
 function share(slug: string) {
-  if (O.share('/app ' + slug)) { resetApps(); O.toast('Команда добавлена в сообщение. Нажми Enter, чтобы отправить'); document.querySelector<HTMLTextAreaElement>('#send textarea')?.focus(); }
-  else O.toast('Открой беседу с другом и напиши /app ' + slug);
+  if (O.share('/app ' + slug)) { resetApps(); O.onReturn(); O.toast('Команда добавлена в поле сообщения'); document.querySelector<HTMLTextAreaElement>('#send textarea')?.focus(); }
+  else O.toast('Откройте чат и отправьте /app ' + slug);
 }

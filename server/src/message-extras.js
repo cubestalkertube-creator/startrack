@@ -8,6 +8,8 @@ export function initMessageExtras({
   pushChannel = () => {},
   canAccessChannel = () => false,
   canInChannel = null,
+  prepareForwardFile,
+  validateDiscussionPost = () => {},
   getAccessibleChannels = null,
   getPollByMessage = null,
   getPollsByMessages = null,
@@ -89,7 +91,7 @@ export function initMessageExtras({
   `);
   const insertForward = db.prepare(`
     INSERT INTO messages (sender, recipient, text, created, file, grp, kind, channel, forwarded_from)
-    VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
   `);
   const userByName = db.prepare('SELECT id FROM users WHERE username = ?');
   const userGroups = db.prepare('SELECT grp FROM group_members WHERE uid = ?');
@@ -362,6 +364,9 @@ export function initMessageExtras({
       const m = getMsgFull.get(id);
       if (!m || m.kind || !canAccessMessage(me, m)) throw [404, 'Сообщение не найдено'];
       if (m.sender !== me.id) throw [403, 'Редактировать можно только свои сообщения'];
+      if (hasTable('polls') && db.prepare('SELECT 1 FROM polls WHERE message_id = ?').get(m.id)) {
+        throw [400, 'Опубликованный опрос нельзя редактировать'];
+      }
       const text = String(b.text ?? '').trim();
       if (!text) throw [400, 'Сообщение не может быть пустым'];
       if (text.length > MAX_LEN) throw [400, `Сообщение не должно превышать ${MAX_LEN} символов`];
@@ -583,19 +588,30 @@ export function initMessageExtras({
         }
       }
 
-      const text = src.text || (src.fname ? `[Вложение: ${src.fname}]` : '');
-      if (!text) throw [400, 'Нечего пересылать'];
-      const created = Date.now();
-      const { lastInsertRowid } = insertForward.run(
-        me.id,
-        toPeer || 0,
-        text,
-        created,
-        toGroup || null,
-        toChannel || null,
-        src.id
-      );
-      const inserted = getMsgFull.get(Number(lastInsertRowid));
+      if (src.file && !prepareForwardFile) throw [400, 'Пересылка вложений недоступна'];
+      if (!src.file && !src.text) throw [400, 'Нечего пересылать'];
+      const file = src.file ? await prepareForwardFile(me, src.file, toPeer, toGroup, toChannel) : null;
+      let newId;
+      try {
+        const recordPost = validateDiscussionPost(me, toGroup, toChannel);
+        const created = Date.now();
+        db.exec('BEGIN');
+        try {
+          file?.save(created);
+          const row = insertForward.run(me.id, toPeer || 0, src.text || '', created, file?.id ?? null,
+            toGroup || null, toChannel || null, src.id);
+          newId = Number(row.lastInsertRowid);
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        recordPost?.();
+      } catch (err) {
+        file?.discard();
+        throw err;
+      }
+      const inserted = getMsgFull.get(newId);
       const message = decorate(formatRow(inserted), me.id);
 
       if (toChannel) {

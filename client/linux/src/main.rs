@@ -48,13 +48,11 @@ fn main() {
     let rules = bypass::DOMAINS.iter().map(|d| format!("MAP {d} {target}")).collect::<Vec<_>>().join(", ");
     let _ = SWITCHES.set(vec![
         ("autoplay-policy", "no-user-gesture-required".into()),
-        ("enable-media-stream", "".into()),
         ("host-resolver-rules", rules),
         // демонстрация экрана в Wayland — через xdg-desktop-portal и PipeWire
         ("enable-features", "WebRTCPipeWireCapturer".into()),
         // без вопроса про пароль связки ключей GNOME/KDE при первом запуске
         ("password-store", "basic".into()),
-        ("hide-screenshare-notification", "".into()),
     ]);
     bridge::serve(listener);
 
@@ -284,30 +282,21 @@ wrap_life_span_handler! {
 wrap_permission_handler! {
     struct StPermissions;
     impl PermissionHandler {
-        // Микрофон, камера и захват экрана — сразу, без вопроса (как allow_media в версии для Windows)
+        // В окне нет панели Chrome. Разрешаем захват только основному интерфейсу.
+        // У встроенных приложений и плееров нет доступа к устройствам.
         fn on_request_media_access_permission(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
-            _requesting_origin: Option<&CefString>,
+            frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
         ) -> i32 {
             let Some(callback) = callback else { return 0 };
-            callback.cont(requested_permissions);
-            1
-        }
-
-        fn on_show_permission_prompt(
-            &self,
-            _browser: Option<&mut Browser>,
-            _prompt_id: u64,
-            _requesting_origin: Option<&CefString>,
-            _requested_permissions: u32,
-            callback: Option<&mut PermissionPromptCallback>,
-        ) -> i32 {
-            let Some(callback) = callback else { return 0 };
-            callback.cont(PermissionRequestResult::ACCEPT);
+            let local = format!("http://127.0.0.1:{}", bridge::port());
+            let trusted = frame.is_some_and(|f| f.is_main() != 0)
+                && requesting_origin.is_some_and(|origin| origin.to_string().trim_end_matches('/') == local);
+            callback.cont(if trusted { requested_permissions } else { 0 });
             1
         }
     }

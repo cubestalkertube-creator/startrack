@@ -1,4 +1,5 @@
 import './threads-polls.css';
+import { ic } from './icons';
 
 export interface ThreadMessage {
   id: string | number;
@@ -87,7 +88,11 @@ export interface ThreadsPollsOpts {
   toast?: (msg: string) => void;
   getMessage?: (msgId: string) => ParentMessageLookup | null | undefined;
   onThreadUpdate?: (thread: Thread) => void;
+  onPollCreated?: (poll: Poll) => void;
   onPollUpdate?: (poll: Poll) => void;
+  enterSends?: () => boolean;
+  canWrite?: () => boolean;
+  canArchive?: (thread: Thread) => boolean;
   onRerender?: () => void;
 }
 
@@ -112,6 +117,7 @@ export interface ThreadsPollsApi {
   renderThreadBadge: (msgId: string, threadCount: number, threadId?: string) => string;
   openThread: (opts: OpenThreadOpts) => Promise<void>;
   closeThread: () => void;
+  refreshPermissions: () => void;
   openThreadsList: (target: ThreadTarget, anchorEl?: HTMLElement | null) => Promise<void>;
   closeThreadsList: () => void;
   openPollComposer: (target: PollTarget) => void;
@@ -120,23 +126,22 @@ export interface ThreadsPollsApi {
   destroy: () => void;
 }
 
-// ---------- SVG Icons ----------
-const IC_THREAD = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>`;
-const IC_CLOSE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
-const IC_ARCHIVE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`;
-const IC_SEND = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`;
-const IC_POLL = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7" rx="1"/><rect x="12" y="6" width="3" height="11" rx="1"/><rect x="17" y="13" width="3" height="4" rx="1"/></svg>`;
-const IC_CHECK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
-const IC_PLUS = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`;
-const IC_TRASH = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`;
+const IC_THREAD = ic('thread', 16);
+const IC_CLOSE = ic('close', 18);
+const IC_ARCHIVE = ic('archive', 16);
+const IC_SEND = ic('send', 16);
+const IC_POLL = ic('poll', 18);
+const IC_CHECK = ic('check', 12);
+const IC_PLUS = ic('plus', 14);
+const IC_TRASH = ic('trash', 15);
 
 const POLL_DURATIONS: Array<{ label: string; sec: number }> = [
-  { label: '1 hour', sec: 3600 },
-  { label: '4 hours', sec: 14400 },
-  { label: '24 hours', sec: 86400 },
-  { label: '3 days', sec: 259200 },
-  { label: '7 days', sec: 604800 },
-  { label: 'No expiry', sec: 0 },
+  { label: '1 час', sec: 3600 },
+  { label: '4 часа', sec: 14400 },
+  { label: '24 часа', sec: 86400 },
+  { label: '3 дня', sec: 259200 },
+  { label: '7 дней', sec: 604800 },
+  { label: 'Без срока', sec: 0 },
 ];
 
 const AV_COLORS = ['#5865f2', '#23a55a', '#f0b232', '#eb459e', '#00a8fc', '#9b59b6', '#e67e22'];
@@ -173,29 +178,37 @@ function formatTime(ts?: number): string {
     d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+const plurals = new Intl.PluralRules('ru');
+function countLabel(n: number, one: string, few: string, many: string) {
+  const form = plurals.select(n);
+  return `${n} ${form === 'one' ? one : form === 'few' ? few : many}`;
+}
+const replyCount = (n: number) => countLabel(n, 'ответ', 'ответа', 'ответов');
+const voteCount = (n: number) => countLabel(n, 'голос', 'голоса', 'голосов');
+
 function formatRelative(ts?: number): string {
   if (!ts) return '';
   const diff = Math.max(0, Date.now() - ts);
   const min = Math.floor(diff / 60000);
-  if (min < 1) return 'just now';
-  if (min < 60) return `${min}m ago`;
+  if (min < 1) return 'только что';
+  if (min < 60) return `${min} мин. назад`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
+  if (hr < 24) return `${hr} ч. назад`;
   const days = Math.floor(hr / 24);
-  return `${days}d ago`;
+  return `${days} дн. назад`;
 }
 
 function formatRemaining(expiresAt?: number | null): string {
-  if (!expiresAt) return 'No expiry';
+  if (!expiresAt) return 'Без срока';
   const diff = expiresAt - Date.now();
-  if (diff <= 0) return 'Ended';
+  if (diff <= 0) return 'Опрос завершён';
   const mins = Math.floor(diff / 60000);
-  if (mins < 1) return '<1m left';
-  if (mins < 60) return `${mins}m left`;
+  if (mins < 1) return 'Осталось меньше минуты';
+  if (mins < 60) return `Осталось ${mins} мин.`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h left`;
+  if (hrs < 24) return `Осталось ${hrs} ч.`;
   const days = Math.floor(hrs / 24);
-  return `${days}d left`;
+  return `Осталось ${days} дн.`;
 }
 
 function pollVoters(opt: PollOption): string[] {
@@ -244,6 +257,8 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
   const threadsById = new Map<string, Thread>();
   const threadsByMsgId = new Map<string, Thread>();
   const pollsById = new Map<string, Poll>();
+  // Key drafts by parent message, including replies written before the thread exists.
+  const replyDrafts = new Map<string, string>();
 
   // Active UI handles
   let drawerBackdrop: HTMLElement | null = null;
@@ -259,6 +274,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
   let listCache: Thread[] = [];
 
   let pollModalBackdrop: HTMLElement | null = null;
+  let pollKeyHandler: ((e: KeyboardEvent) => void) | null = null;
 
   function cacheThread(t: Thread) {
     threadsById.set(String(t.id), t);
@@ -280,19 +296,19 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     const count = Math.max(threadCount || 0, cached ? threadCountOf(cached) : 0);
     const tid = threadId ?? cached?.id ?? '';
     if (count <= 0 && !tid) return '';
-    const replyLabel = count === 1 ? '1 reply' : `${count} replies`;
+    const replyLabel = replyCount(count);
     const titleHint = cached?.title ? ` · ${esc(cached.title)}` : '';
     return `<button type="button" class="tp-thread-badge" data-tp-open-thread="1" data-tp-msg-id="${esc(String(msgId))}"${tid ? ` data-tp-thread-id="${esc(String(tid))}"` : ''}>
       <span class="tp-thread-badge-ic">${IC_THREAD}</span>
       <span class="tp-thread-badge-count">${esc(replyLabel)}</span>
       <span class="tp-thread-badge-sep">·</span>
-      <span class="tp-thread-badge-cta">View thread${titleHint} ›</span>
+      <span class="tp-thread-badge-cta">Ветка${titleHint} ›</span>
     </button>`;
   }
 
   function patchThreadBadgeInDom(t: Thread) {
     const count = threadCountOf(t);
-    const replyLabel = count === 1 ? '1 reply' : `${count} replies`;
+    const replyLabel = replyCount(count);
     const sel = `.tp-thread-badge[data-tp-thread-id="${CSS.escape(String(t.id))}"], .tp-thread-badge[data-tp-msg-id="${CSS.escape(String(t.messageId))}"]`;
     document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
       el.dataset.tpThreadId = String(t.id);
@@ -318,13 +334,13 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     if (!activeMessages.length) {
       return `<div class="tp-thread-empty">
         <div class="tp-thread-empty-ic">${IC_THREAD}</div>
-        <div><b>No replies yet</b></div>
-        <div>Start the conversation in this thread.</div>
+        <div><b>Ответов пока нет</b></div>
+        <div>Напишите первый ответ.</div>
       </div>`;
     }
     return activeMessages
       .map((m) => {
-        const displayName = opts.name(m.sender) || m.senderName || m.sname || 'Unknown';
+        const displayName = opts.name(m.sender) || m.senderName || m.sname || 'Участник';
         return `<div class="tp-tmsg" data-tp-tmsg-id="${esc(String(m.id))}">
           ${avatarMarkup(m.sender, displayName)}
           <div class="tp-tmsg-body">
@@ -339,6 +355,17 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       .join('');
   }
 
+  function refreshPermissions() {
+    if (!drawerBackdrop) return;
+    const canWrite = opts.canWrite?.() ?? true;
+    const form = drawerBackdrop.querySelector<HTMLFormElement>('[data-tp-reply-form]');
+    if (form) form.hidden = !canWrite;
+    const notice = drawerBackdrop.querySelector<HTMLElement>('[data-tp-readonly]');
+    if (notice) notice.hidden = canWrite;
+    const canArchive = !!activeThread && (opts.canArchive?.(activeThread) ?? true);
+    drawerBackdrop.querySelectorAll<HTMLButtonElement>('[data-tp-archive]').forEach(button => button.hidden = !canArchive);
+  }
+
   function renderDrawerBody(initialTitle?: string) {
     if (!drawerBackdrop) return;
     const drawer = drawerBackdrop.querySelector<HTMLElement>('.tp-drawer');
@@ -351,27 +378,27 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     const parent = t?.parentMessage ?? (msgIdStr ? opts.getMessage?.(msgIdStr) : null);
 
     const parentName = parent
-      ? opts.name(parent.sender) || (parent as { senderName?: string }).senderName || parent.sname || 'Unknown'
+      ? opts.name(parent.sender) || (parent as { senderName?: string }).senderName || parent.sname || 'Участник'
       : '';
 
     const defaultTitle =
       initialTitle?.trim() ||
-      (parent?.text ? parent.text.trim().slice(0, 60) : 'New Thread');
+      (parent?.text ? parent.text.trim().slice(0, 60) : 'Новая ветка');
 
     drawer.innerHTML = `
       <header class="tp-drawer-head">
         <span class="tp-drawer-head-ic">${IC_THREAD}</span>
         <div class="tp-drawer-title-wrap">
-          <h3 class="tp-drawer-title" title="${esc(t ? t.title : 'Create Thread')}">${esc(t ? t.title : 'Create Thread')}</h3>
-          ${archived ? '<span class="tp-badge archived">Archived</span>' : ''}
+          <h3 class="tp-drawer-title" title="${esc(t ? t.title : 'Создать ветку')}">${esc(t ? t.title : 'Создать ветку')}</h3>
+          ${archived ? '<span class="tp-badge archived">В архиве</span>' : ''}
         </div>
         <div class="tp-drawer-actions">
           ${
             t
-              ? `<button type="button" class="ibtn" data-tp-archive title="${archived ? 'Unarchive thread' : 'Archive thread'}" aria-label="${archived ? 'Unarchive thread' : 'Archive thread'}">${IC_ARCHIVE}</button>`
+              ? `<button type="button" class="ibtn" data-tp-archive title="${archived ? 'Вернуть из архива' : 'Перенести в архив'}" aria-label="${archived ? 'Вернуть из архива' : 'Перенести в архив'}">${IC_ARCHIVE}</button>`
               : ''
           }
-          <button type="button" class="ibtn" data-tp-close-drawer title="Close" aria-label="Close">${IC_CLOSE}</button>
+          <button type="button" class="ibtn" data-tp-close-drawer title="Закрыть" aria-label="Закрыть">${IC_CLOSE}</button>
         </div>
       </header>
 
@@ -390,31 +417,33 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       ${
         isDraft
           ? `<div class="tp-create-bar">
-              <label for="tp-new-title">Thread Name</label>
-              <input id="tp-new-title" type="text" maxlength="100" value="${esc(defaultTitle)}" placeholder="Enter a thread name…" />
+              <label for="tp-new-title">Название ветки</label>
+              <input id="tp-new-title" type="text" maxlength="100" value="${esc(defaultTitle)}" placeholder="Название ветки…" />
             </div>`
           : ''
       }
 
       <div class="tp-thread-msgs" id="tp-thread-msgs">
-        ${isDraft ? `<div class="tp-thread-empty"><div class="tp-thread-empty-ic">${IC_THREAD}</div><div>Type a message below to create this thread.</div></div>` : renderThreadMessagesHtml()}
+        ${isDraft ? `<div class="tp-thread-empty"><div class="tp-thread-empty-ic">${IC_THREAD}</div><div>Ветка появится после первого ответа.</div></div>` : renderThreadMessagesHtml()}
       </div>
 
       <footer class="tp-drawer-foot">
         ${
           archived
             ? `<div class="tp-archived-banner">
-                <span>This thread is archived.</span>
-                <button type="button" class="btn sm sec" data-tp-archive>Unarchive</button>
+                <span>Ветка в архиве.</span>
+                <button type="button" class="btn sm sec" data-tp-archive>Вернуть из архива</button>
               </div>`
-            : `<form class="tp-composer" data-tp-reply-form>
-                <textarea rows="1" maxlength="4000" placeholder="${isDraft ? 'Write the first reply…' : 'Reply in thread…'}"></textarea>
-                <button type="submit" class="tp-send-btn" title="Send reply" aria-label="Send reply">${IC_SEND}</button>
+            : `<div class="tp-archived-banner" data-tp-readonly hidden>Ветка доступна только для чтения</div>
+              <form class="tp-composer" data-tp-reply-form>
+                <textarea rows="1" aria-label="Ответ в ветке" maxlength="4000" placeholder="${isDraft ? 'Первый ответ…' : 'Ответить в ветке…'}"></textarea>
+                <button type="submit" class="tp-send-btn" title="Отправить ответ" aria-label="Отправить ответ">${IC_SEND}</button>
               </form>`
         }
       </footer>
     `;
 
+    refreshPermissions();
     const msgBox = drawer.querySelector<HTMLElement>('#tp-thread-msgs');
     if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
 
@@ -428,13 +457,15 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           const res = await opts.api(`/api/threads/${encodeURIComponent(activeThread.id)}/archive`, {
             archived: targetState,
           });
+          // A WebSocket update or navigation may have replaced this drawer.
+          if (!btn.isConnected) return;
           const updated: Thread = res?.thread ?? { ...activeThread, archived: targetState };
           activeThread = updated;
           cacheThread(updated);
           opts.onThreadUpdate?.(updated);
           renderDrawerBody();
         } catch (err) {
-          toast((err as Error).message || 'Failed to update thread');
+          toast((err as Error).message || 'Не удалось изменить ветку');
         }
       });
     });
@@ -448,9 +479,15 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
         textarea.style.height = 'auto';
         textarea.style.height = Math.min(120, Math.max(24, textarea.scrollHeight)) + 'px';
       };
-      textarea.addEventListener('input', autoResize);
+      textarea.value = replyDrafts.get(msgIdStr) || '';
+      autoResize();
+      textarea.addEventListener('input', () => {
+        if (textarea.value) replyDrafts.set(msgIdStr, textarea.value);
+        else replyDrafts.delete(msgIdStr);
+        autoResize();
+      });
       textarea.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && ((opts.enterSends?.() ?? true) || e.ctrlKey || e.metaKey)) {
           e.preventDefault();
           form.requestSubmit();
         }
@@ -459,19 +496,21 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         const text = textarea.value.trim();
-        if (!text) return;
+        if (!text || sendBtn?.disabled) return;
         if (sendBtn) sendBtn.disabled = true;
+        textarea.readOnly = true;
 
         try {
           // If draft, create thread first
           if (!activeThread && activeDraftMsgId) {
             const titleInput = drawer.querySelector<HTMLInputElement>('#tp-new-title');
-            const title = (titleInput?.value.trim() || defaultTitle || 'Thread').slice(0, 100);
+            const title = (titleInput?.value.trim() || defaultTitle || 'Ветка').slice(0, 100);
             const createdRes = await opts.api('/api/threads', {
               messageId: activeDraftMsgId,
               title,
             });
             const thread: Thread = createdRes?.thread ?? createdRes;
+            if (!form.isConnected) return;
             activeThread = thread;
             activeDraftMsgId = null;
             cacheThread(thread);
@@ -482,6 +521,8 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           const res = await opts.api(`/api/threads/${encodeURIComponent(activeThread.id)}/messages`, {
             text,
           });
+          if (replyDrafts.get(msgIdStr)?.trim() === text) replyDrafts.delete(msgIdStr);
+          if (!form.isConnected || !activeThread) return;
           const msg: ThreadMessage | undefined = res?.message ?? (res?.id ? res : undefined);
           textarea.value = '';
           autoResize();
@@ -493,16 +534,20 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
             };
             cacheThread(activeThread);
             patchThreadBadgeInDom(activeThread);
+            opts.onThreadUpdate?.(activeThread);
           }
           renderDrawerBody();
           drawerBackdrop?.querySelector<HTMLTextAreaElement>('[data-tp-reply-form] textarea')?.focus();
         } catch (err) {
-          toast((err as Error).message || 'Failed to send reply');
+          textarea.readOnly = false;
+          toast((err as Error).message || 'Не удалось отправить ответ');
           if (sendBtn) sendBtn.disabled = false;
         }
       });
 
-      setTimeout(() => textarea.focus(), 20);
+      if (!form.hidden && !matchMedia('(pointer: coarse)').matches) {
+        (drawer.querySelector<HTMLInputElement>('#tp-new-title') || textarea).focus({ preventScroll: true });
+      }
     }
   }
 
@@ -519,7 +564,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
 
     const backdrop = document.createElement('div');
     backdrop.className = 'tp-drawer-backdrop';
-    backdrop.innerHTML = `<aside class="tp-drawer" role="dialog" aria-label="Thread"></aside>`;
+    backdrop.innerHTML = `<aside class="tp-drawer" role="dialog" aria-label="Ветка"></aside>`;
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) closeThread();
     });
@@ -548,12 +593,12 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     drawer.innerHTML = `
       <header class="tp-drawer-head">
         <span class="tp-drawer-head-ic">${IC_THREAD}</span>
-        <div class="tp-drawer-title-wrap"><h3 class="tp-drawer-title">Loading thread…</h3></div>
+        <div class="tp-drawer-title-wrap"><h3 class="tp-drawer-title">Загружаем ветку…</h3></div>
         <div class="tp-drawer-actions">
-          <button type="button" class="ibtn" data-tp-close-drawer aria-label="Close">${IC_CLOSE}</button>
+          <button type="button" class="ibtn" data-tp-close-drawer aria-label="Закрыть">${IC_CLOSE}</button>
         </div>
       </header>
-      <div class="tp-thread-msgs"><div class="tp-thread-empty">Loading messages…</div></div>
+      <div class="tp-thread-msgs"><div class="tp-thread-empty">Загружаем сообщения…</div></div>
     `;
     drawer.querySelector('[data-tp-close-drawer]')?.addEventListener('click', closeThread);
 
@@ -564,7 +609,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
         threadsById.get(String(resolvedId)) ?? {
           id: String(resolvedId),
           messageId: openOpts.messageId ?? '',
-          title: openOpts.title || 'Thread',
+          title: openOpts.title || 'Ветка',
         };
       activeThread = thread;
       activeMessages = Array.isArray(res?.messages) ? res.messages : [];
@@ -572,7 +617,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       renderDrawerBody();
     } catch (err) {
       if (drawerBackdrop !== backdrop) return;
-      toast((err as Error).message || 'Failed to load thread');
+      toast((err as Error).message || 'Не удалось загрузить ветку');
       closeThread();
     }
   }
@@ -606,13 +651,13 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     listPopover.querySelectorAll<HTMLElement>('.tp-tab').forEach((tab) => {
       const kind = tab.dataset.tpTab;
       tab.classList.toggle('active', kind === listTab);
-      if (kind === 'active') tab.textContent = `Active (${activeCount})`;
-      if (kind === 'archived') tab.textContent = `Archived (${archivedCount})`;
+      if (kind === 'active') tab.textContent = `Активные (${activeCount})`;
+      if (kind === 'archived') tab.textContent = `В архиве (${archivedCount})`;
     });
 
     if (!filtered.length) {
       listEl.innerHTML = `<div class="tp-thread-empty" style="padding:20px 10px">
-        <span>${q ? 'No matching threads.' : listTab === 'active' ? 'No active threads yet.' : 'No archived threads.'}</span>
+        <span>${q ? 'Веток с таким названием нет.' : listTab === 'active' ? 'Активных веток пока нет.' : 'В архиве пусто.'}</span>
       </div>`;
       return;
     }
@@ -620,12 +665,12 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     listEl.innerHTML = filtered
       .map((t) => {
         const cnt = threadCountOf(t);
-        const replyTxt = cnt === 1 ? '1 reply' : `${cnt} replies`;
+        const replyTxt = replyCount(cnt);
         const ts = t.lastMessageAt ?? t.updated ?? t.created;
         return `<button type="button" class="tp-thread-item" data-tp-pick-thread="${esc(String(t.id))}">
           <div class="tp-thread-item-top">
-            <span class="tp-thread-item-title">${esc(t.title || 'Untitled Thread')}</span>
-            ${t.archived ? '<span class="tp-badge archived">Archived</span>' : ''}
+            <span class="tp-thread-item-title">${esc(t.title || 'Без названия')}</span>
+            ${t.archived ? '<span class="tp-badge archived">В архиве</span>' : ''}
           </div>
           <div class="tp-thread-item-meta">
             <span>${esc(replyTxt)}</span>
@@ -659,16 +704,16 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     pop.innerHTML = `
       <div class="tp-pop-head">
         ${IC_THREAD}
-        <h3>Threads</h3>
+        <h3>Ветки</h3>
         <div class="tp-tabs">
-          <button type="button" class="tp-tab active" data-tp-tab="active">Active</button>
-          <button type="button" class="tp-tab" data-tp-tab="archived">Archived</button>
+          <button type="button" class="tp-tab active" data-tp-tab="active">Активные</button>
+          <button type="button" class="tp-tab" data-tp-tab="archived">В архиве</button>
         </div>
       </div>
       <div class="tp-pop-search">
-        <input type="text" placeholder="Search threads…" aria-label="Search threads" />
+        <input type="text" placeholder="Поиск по веткам…" aria-label="Поиск по веткам" />
       </div>
-      <div class="tp-pop-list"><div class="tp-thread-empty" style="padding:20px 10px">Loading threads…</div></div>
+      <div class="tp-pop-list"><div class="tp-thread-empty" style="padding:20px 10px">Загружаем ветки…</div></div>
     `;
     document.body.append(pop);
     listPopover = pop;
@@ -718,12 +763,14 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     } catch (err) {
       if (listPopover !== pop) return;
       const listEl = pop.querySelector<HTMLElement>('.tp-pop-list');
-      if (listEl) listEl.innerHTML = `<div class="tp-thread-empty" style="padding:20px 10px">${esc((err as Error).message || 'Failed to load threads')}</div>`;
+      if (listEl) listEl.innerHTML = `<div class="tp-thread-empty" style="padding:20px 10px">${esc((err as Error).message || 'Не удалось загрузить ветки')}</div>`;
     }
   }
 
   // ---------- 4. Poll Composer Modal ----------
   function closePollComposer() {
+    if (pollKeyHandler) document.removeEventListener('keydown', pollKeyHandler);
+    pollKeyHandler = null;
     pollModalBackdrop?.remove();
     pollModalBackdrop = null;
   }
@@ -735,36 +782,36 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     let optionsState = ['', ''];
 
     backdrop.innerHTML = `
-      <form class="tp-poll-modal" role="dialog" aria-modal="true" aria-label="Create a Poll" novalidate>
+      <form class="tp-poll-modal" role="dialog" aria-modal="true" aria-label="Новый опрос" novalidate>
         <div class="tp-modal-head">
-          <h2>${IC_POLL} Create a Poll</h2>
-          <button type="button" class="ibtn" data-tp-poll-cancel aria-label="Close">${IC_CLOSE}</button>
+          <h2>${IC_POLL} Новый опрос</h2>
+          <button type="button" class="ibtn" data-tp-poll-cancel aria-label="Закрыть">${IC_CLOSE}</button>
         </div>
         <div class="tp-modal-body">
           <div class="tp-field">
             <div class="tp-field-label">
-              <span>Question</span>
+              <span>Вопрос</span>
               <span class="tp-field-count" data-tp-qcount>0 / 300</span>
             </div>
-            <textarea name="question" rows="2" maxlength="300" placeholder="Ask a question…" required></textarea>
+            <textarea aria-label="Вопрос" name="question" rows="2" maxlength="300" placeholder="Задайте вопрос…" required></textarea>
           </div>
 
           <div class="tp-field">
             <div class="tp-field-label">
-              <span>Answers</span>
+              <span>Варианты ответа</span>
               <span class="tp-field-count" data-tp-ocount>2 / 10</span>
             </div>
             <div class="tp-options-list" data-tp-opts></div>
-            <button type="button" class="tp-add-opt" data-tp-add-opt>${IC_PLUS} Add another answer</button>
+            <button type="button" class="tp-add-opt" data-tp-add-opt>${IC_PLUS} Добавить вариант</button>
           </div>
 
           <div class="tp-poll-settings">
             <label class="tp-switch-label">
               <input type="checkbox" class="tp-switch" name="multi" />
-              <span>Allow multiple answers</span>
+              <span>Несколько вариантов ответа</span>
             </label>
             <label class="tp-dur-wrap">
-              <span>Duration</span>
+              <span>Срок</span>
               <select name="duration">
                 ${POLL_DURATIONS.map(
                   (d) => `<option value="${d.sec}"${d.sec === 86400 ? ' selected' : ''}>${esc(d.label)}</option>`
@@ -776,8 +823,8 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           <div class="tp-modal-err" data-tp-err role="alert"></div>
         </div>
         <div class="tp-modal-foot">
-          <button type="button" class="btn sec" data-tp-poll-cancel>Cancel</button>
-          <button type="submit" class="btn" data-tp-poll-submit>Post Poll</button>
+          <button type="button" class="btn sec" data-tp-poll-cancel>Отмена</button>
+          <button type="submit" class="btn" data-tp-poll-submit>Создать опрос</button>
         </div>
       </form>
     `;
@@ -800,8 +847,8 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           (val, idx) => `
         <div class="tp-opt-row">
           <span class="tp-opt-num">${idx + 1}</span>
-          <input type="text" maxlength="100" data-tp-opt-idx="${idx}" value="${esc(val)}" placeholder="Option ${idx + 1}" />
-          <button type="button" class="tp-opt-del" data-tp-opt-del="${idx}" title="Remove option" aria-label="Remove option"${optionsState.length <= 2 ? ' disabled' : ''}>${IC_TRASH}</button>
+          <input type="text" maxlength="100" aria-label="Вариант ${idx + 1}" data-tp-opt-idx="${idx}" value="${esc(val)}" placeholder="Вариант ${idx + 1}" />
+          <button type="button" class="tp-opt-del" data-tp-opt-del="${idx}" title="Убрать вариант" aria-label="Убрать вариант"${optionsState.length <= 2 ? ' disabled' : ''}>${IC_TRASH}</button>
         </div>`
         )
         .join('');
@@ -844,18 +891,11 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       }
     });
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        document.removeEventListener('keydown', onKey);
-        closePollComposer();
-      }
-    };
-    document.addEventListener('keydown', onKey);
-
     const closeAll = () => {
-      document.removeEventListener('keydown', onKey);
-      closePollComposer();
+      if (pollModalBackdrop === backdrop) closePollComposer();
     };
+    pollKeyHandler = e => { if (e.key === 'Escape') closeAll(); };
+    document.addEventListener('keydown', pollKeyHandler);
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) closeAll();
@@ -864,15 +904,16 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (submitBtn.disabled) return;
       const question = qInput.value.trim();
       const cleaned = optionsState.map((o) => o.trim()).filter(Boolean);
       if (!question) {
-        errBox.textContent = 'Please enter a poll question.';
+        errBox.textContent = 'Введите вопрос.';
         qInput.focus();
         return;
       }
       if (cleaned.length < 2) {
-        errBox.textContent = 'Please provide at least 2 answers.';
+        errBox.textContent = 'Нужны хотя бы два варианта ответа.';
         return;
       }
       const multi = form.querySelector<HTMLInputElement>('input[name="multi"]')?.checked ?? false;
@@ -892,17 +933,20 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
         const res = await opts.api('/api/polls', payload);
         const poll: Poll | undefined = res?.poll ?? (res?.id ? res : undefined);
         if (poll) {
-          pollsById.set(String(poll.id), poll);
-          opts.onPollUpdate?.(poll);
+          // A WebSocket vote may already be newer than this HTTP response.
+          if (!pollsById.has(String(poll.id))) {
+            pollsById.set(String(poll.id), poll);
+            opts.onPollCreated?.(poll);
+          }
         }
         closeAll();
       } catch (err) {
-        errBox.textContent = (err as Error).message || 'Failed to create poll.';
+        errBox.textContent = (err as Error).message || 'Не удалось создать опрос.';
         submitBtn.disabled = false;
       }
     });
 
-    setTimeout(() => qInput.focus(), 20);
+    qInput.focus({ preventScroll: true });
   }
 
   // ---------- 5. Interactive Poll Card ----------
@@ -917,7 +961,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     const showResults = ended || userVotedAny || totalVotes > 0;
     const isAuthor = pollAuthorId(poll) === meStr && meStr !== '';
     const exp = poll.expiresAt ?? poll.expires_at ?? null;
-    const remaining = ended ? 'Ended' : formatRemaining(exp);
+    const remaining = ended ? 'Опрос завершён' : formatRemaining(exp);
 
     const optsHtml = poll.options
       .map((opt, idx) => {
@@ -933,8 +977,8 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
         ]
           .filter(Boolean)
           .join(' ');
-        const voteTxt = votes === 1 ? '1 vote' : `${votes} votes`;
-        return `<button type="button" class="${classes}" data-tp-poll-vote="${esc(String(opt.id))}" data-tp-poll-id="${esc(String(poll.id))}"${ended ? ' disabled' : ''}>
+        const voteTxt = voteCount(votes);
+        return `<button type="button" class="${classes}" aria-pressed="${voted}" data-tp-poll-vote="${esc(String(opt.id))}" data-tp-poll-id="${esc(String(poll.id))}"${ended ? ' disabled' : ''}>
           <span class="tp-poll-bar" style="width:${showResults ? pct : 0}%"></span>
           <span class="tp-poll-check">${voted ? IC_CHECK : ''}</span>
           <span class="tp-poll-opt-label">${esc(opt.text)}</span>
@@ -947,23 +991,23 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       })
       .join('');
 
-    const totalTxt = totalVotes === 1 ? '1 vote' : `${totalVotes} votes`;
+    const totalTxt = voteCount(totalVotes);
 
     return `
       <div class="tp-poll-head">
         <h4 class="tp-poll-q">${esc(poll.question)}</h4>
-        <div class="tp-poll-sub">${poll.multi ? 'Select one or more answers' : 'Select one answer'}</div>
+        <div class="tp-poll-sub">${poll.multi ? 'Можно выбрать несколько вариантов' : 'Выберите один вариант'}</div>
       </div>
       <div class="tp-poll-opts">${optsHtml}</div>
       <div class="tp-poll-foot">
         <div class="tp-poll-meta">
           <span>${esc(totalTxt)}</span>
           <span>·</span>
-          ${ended ? '<span class="tp-poll-ended">Ended</span>' : `<span>${esc(remaining)}</span>`}
+          ${ended ? '<span class="tp-poll-ended">Завершён</span>' : `<span>${esc(remaining)}</span>`}
         </div>
         ${
           isAuthor && !ended
-            ? `<button type="button" class="tp-poll-close-btn" data-tp-poll-close="${esc(String(poll.id))}">Close Poll</button>`
+            ? `<button type="button" class="tp-poll-close-btn" data-tp-poll-close="${esc(String(poll.id))}">Завершить опрос</button>`
             : ''
         }
       </div>
@@ -1018,7 +1062,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           opts.onPollUpdate?.(poll);
         }
       } catch (err) {
-        toast((err as Error).message || 'Failed to vote');
+        toast((err as Error).message || 'Не удалось проголосовать');
         voteBtn.disabled = false;
       }
       return;
@@ -1040,7 +1084,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           opts.onPollUpdate?.(poll);
         }
       } catch (err) {
-        toast((err as Error).message || 'Failed to close poll');
+        toast((err as Error).message || 'Не удалось завершить опрос');
         closeBtn.disabled = false;
       }
     }
@@ -1076,13 +1120,15 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
         const msg: ThreadMessage | undefined = ev.message ?? (ev.id && ev.text != null ? ev : undefined);
         const tid = String(ev.threadId ?? msg?.threadId ?? ev.thread?.id ?? '');
         if (tid) {
-          const existing = threadsById.get(tid);
+          const existing = threadsById.get(tid) ?? (ev.messageId ? {
+            id: tid, title: '', messageId: ev.messageId, group: ev.group ?? ev.grp, channel: ev.channel,
+          } : undefined);
           const nextThread: Thread | undefined = ev.thread
             ? ev.thread
             : existing
               ? {
                   ...existing,
-                  messageCount: threadCountOf(existing) + 1,
+                  messageCount: Number(ev.messageCount ?? threadCountOf(existing) + 1),
                   lastMessageAt: msg?.created ?? Date.now(),
                 }
               : undefined;
@@ -1093,6 +1139,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
           }
 
           if (activeThread && String(activeThread.id) === tid && msg) {
+            if (nextThread) activeThread = nextThread;
             if (!activeMessages.some((m) => String(m.id) === String(msg.id))) {
               activeMessages.push(msg);
               const box = drawerBackdrop?.querySelector<HTMLElement>('#tp-thread-msgs');
@@ -1140,9 +1187,10 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
       case 'poll_created': {
         const poll: Poll | undefined = ev.poll ?? (ev.id ? ev : undefined);
         if (poll) {
-          pollsById.set(String(poll.id), poll);
-          opts.onPollUpdate?.(poll);
-          opts.onRerender?.();
+          if (!pollsById.has(String(poll.id))) {
+            pollsById.set(String(poll.id), poll);
+            opts.onPollCreated?.(poll);
+          }
         }
         return true;
       }
@@ -1174,6 +1222,7 @@ export function initThreadsPolls(opts: ThreadsPollsOpts): ThreadsPollsApi {
     renderThreadBadge,
     openThread,
     closeThread,
+    refreshPermissions,
     openThreadsList,
     closeThreadsList,
     openPollComposer,

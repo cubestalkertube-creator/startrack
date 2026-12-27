@@ -91,6 +91,12 @@ export function initSocial({
   `);
   const addBookmark = db.prepare('INSERT OR IGNORE INTO bookmarks (uid, message_id, created) VALUES (?, ?, ?)');
   const delBookmark = db.prepare('DELETE FROM bookmarks WHERE uid = ? AND message_id = ?');
+  const bookmarkIdsQ = db.prepare(`SELECT b.message_id AS messageId, m.sender, m.recipient, m.grp, m.channel
+    FROM bookmarks b JOIN messages m ON m.id = b.message_id WHERE b.uid = ?`);
+  // Only messages containing @ are candidates. Check membership in the query,
+  // then compare complete Unicode names in JS (SQLite lower() is ASCII only).
+  db.exec(`CREATE INDEX IF NOT EXISTS messages_mentions ON messages(id DESC)
+    WHERE kind IS NULL AND instr(text, '@') > 0`);
   const listBookmarksQ = db.prepare(`
     SELECT b.message_id AS messageId, b.created AS savedAt,
       m.id, m.sender, m.recipient, m.text, m.created, m.grp, m.channel, m.file,
@@ -226,7 +232,32 @@ export function initSocial({
       return { ok: true };
     },
 
-    'GET /api/bookmarks': async (me) => {
+    'GET /api/mentions': async (me) => {
+      const rows = db.prepare(`SELECT m.id, m.sender, m.recipient, m.grp, m.channel,
+          substr(m.text, 1, 4000) AS text, m.created, u.username AS sname
+        FROM messages m LEFT JOIN users u ON u.id = m.sender
+        WHERE m.kind IS NULL AND instr(m.text, '@') > 0 AND m.sender != ?
+          AND ((m.grp IS NULL AND m.channel IS NULL AND m.recipient = ?)
+            OR m.grp IN (SELECT grp FROM group_members WHERE uid = ?)
+            OR m.channel IN (SELECT c.id FROM server_channels c
+              JOIN server_members sm ON sm.server_id = c.server_id WHERE sm.uid = ?))
+        ORDER BY m.id DESC`).iterate(me.id, me.id, me.id, me.id);
+      const username = me.username.toLowerCase();
+      const mentions = [];
+      for (const m of rows) {
+        const names = m.text.toLowerCase().match(/(?<![\p{L}\d_.-])@[\p{L}\d_.-]+/gu);
+        if (!names?.some(n => n === '@' + username || [username, 'everyone', 'here'].includes(n.slice(1).replace(/\.+$/, '')))) continue;
+        if (canAccessMsg(me, m) && !isBlocked(me.id, m.sender)) mentions.push(m);
+        if (mentions.length >= 50) break;
+      }
+      return { mentions };
+    },
+
+    'GET /api/bookmarks': async (me, _b, url) => {
+      if (url?.searchParams.get('ids') === '1') {
+        const ids = bookmarkIdsQ.all(me.id).filter(m => canAccessMsg(me, m)).map(m => m.messageId);
+        return { ids };
+      }
       const rows = listBookmarksQ.all(me.id).filter((r) => canAccessMsg(me, r));
       const bookmarks = rows.map((r) => ({
         messageId: r.messageId,

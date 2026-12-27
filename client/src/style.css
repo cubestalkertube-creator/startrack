@@ -97,9 +97,9 @@ body {
 :root[data-theme="gradient"][data-theme-mode="light"] .composer { background: rgba(255, 255, 255, 0.7); border-color: rgba(0, 0, 0, 0.12); }
 :root[data-theme="gradient"][data-theme-mode="light"] .composer textarea { color: #2e3338; }
 :root[data-theme="gradient"][data-theme-mode="light"] .composer textarea::placeholder { color: #888d96; }
-:root[data-theme="gradient"][data-theme-mode="light"] input,
+:root[data-theme="gradient"][data-theme-mode="light"] input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]),
 :root[data-theme="gradient"][data-theme-mode="light"] select,
-:root[data-theme="gradient"][data-theme-mode="light"] textarea { background: rgba(255, 255, 255, 0.75); color: #060607; border-color: rgba(0, 0, 0, 0.12); }
+:root[data-theme="gradient"][data-theme-mode="light"] textarea:not(.composer textarea) { background: rgba(255, 255, 255, 0.75); color: #060607; border-color: rgba(0, 0, 0, 0.12); }
 :root[data-theme="gradient"][data-theme-mode="light"] .settings { background: rgba(246, 246, 250, 0.82); backdrop-filter: blur(28px); -webkit-backdrop-filter: blur(28px); }
 :root[data-theme="gradient"][data-theme-mode="light"] .set-nav { background: rgba(255, 255, 255, 0.45); }
 :root[data-theme="gradient"][data-theme-mode="light"] .dlg { background: rgba(255, 255, 255, 0.95); color: #2e3338; }
@@ -107,7 +107,9 @@ body {
 :root[data-theme="gradient"][data-theme-mode="light"] .btn.sec { background: rgba(255, 255, 255, 0.8); color: #2e3338; }
 :root[data-theme="gradient"][data-theme-mode="light"] .btn.sec:hover { background: rgba(255, 255, 255, 0.95); }
 :root[data-theme="gradient"][data-theme-mode="light"] .rbtn:hover { background: rgba(255, 255, 255, 0.85); }
-:root[data-theme="gradient"][data-theme-mode="light"] .msg-tools { background: #ffffff; border-color: #dcdfe3; }
+@media (pointer: fine) and (min-width: 761px) {
+  :root[data-theme="gradient"][data-theme-mode="light"] .msg-tools { background: #ffffff; border-color: #dcdfe3; }
+}
 /* Эмодзи — шрифтом Twemoji, как в Discord (графика: Twemoji, CC-BY 4.0).
    Twemoji — для любого текста, но без цифр, # и *: их рисует обычный шрифт;
    TwemojiFull — внутри .emo, где точно эмодзи (там нужны и клавиши вроде 1️⃣) */
@@ -592,13 +594,13 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
 @keyframes pop { from { opacity: 0; transform: translate(-50%, -8px) scale(.96); } }
 
 /* ---------- настройки ---------- */
-.settings { position: fixed; inset: 0; z-index: 20; display: flex; background: var(--ub); animation: zoomin .15s ease-out; }
+.settings { position: fixed; inset: 0; z-index: 20; display: flex; background: var(--ub); animation: fade .12s ease-out; }
 @keyframes zoomin { from { opacity: 0; transform: scale(1.04); } }
 .set-nav { flex: 1 0 218px; background: var(--chat); display: flex; justify-content: flex-end; overflow-y: auto; }
 .set-nav-in { width: 218px; padding: 60px 8px 20px 20px; display: flex; flex-direction: column; gap: 2px; }
 .set-me { display: flex; align-items: center; gap: 10px; padding: 0 10px 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .set-me b { display: block; color: var(--head); font-weight: 600; }
-.set-me span { color: var(--muted); font-size: 13px; }
+.set-me > div > span { color: var(--muted); font-size: 13px; }
 .set-nav h5 { margin: 12px 10px 6px; color: var(--muted); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; }
 .sn { text-align: left; height: 34px; padding: 0 10px; border-radius: 6px; color: #b5bac1; font-weight: 500; display: flex; align-items: center; justify-content: space-between; }
 .sn:hover { background: var(--hover); color: var(--text); }
@@ -1107,7 +1109,7 @@ input[type=range] { accent-color: var(--accent); padding: 0; height: 40px; backg
   .app { grid-template-columns: 72px minmax(0, 1fr); }
   .main { grid-column: 1 / -1; display: none; border: 0; }
   .app.m-main .main { display: flex; }
-  .app.m-main .rail, .app.m-main .side, .app.m-main .dock { display: none; }
+  .app.m-main > :is(.rail, .side, .dock) { display: none; }
   .side { border-top-left-radius: 0; }
   .tb-back { display: grid; place-items: center; width: 36px; height: 36px; margin-left: -8px; border-radius: 8px; color: #b5bac1; flex: none; }
   .topbar { padding-left: 12px; }
@@ -1750,7 +1752,7 @@ startrack-app-stage iframe { position: absolute; left: 50%; top: 50%; display: b
 .w-p-yt > video,.w-p-vi > video { width:100%; height:100%; object-fit:contain; background:#000; }
 .w-p-vi { background:#000; }
 .yt-bar { flex-wrap:wrap; }
-@media (pointer:coarse) { .msg-tools { display:flex; position:static; float:right; margin-left:8px; } }
+
 @media (max-width:600px) { .composer { gap:3px; } .composer textarea { min-width:40px; } .sticker-grid { grid-template-columns:repeat(3,1fr); } }
 
 /* Integrated Discord-grade modules layout hooks */

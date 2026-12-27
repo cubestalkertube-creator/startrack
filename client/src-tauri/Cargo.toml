@@ -30,5 +30,4 @@ panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
 netdev = "0.47.0"
-webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_Threading"] }

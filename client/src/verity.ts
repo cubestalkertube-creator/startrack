@@ -29,6 +29,7 @@ type Opts = {
   setTheme(id: string | null): void; // null — вернуть тему пользователя
   os(): string;
   back: string; // кнопка «Назад» для телефона
+  enterSends(): boolean;
   isEnabled?: () => boolean; // чат-бот включён в настройках
   pc?: { invoke(cmd: string, args?: Record<string, unknown>): Promise<any> } | null; // Tauri на ПК: руки Верити
   hasPersonality?: () => boolean; // включена ли личность
@@ -40,12 +41,13 @@ type Opts = {
 type Chat = {
   id: number; title: string; updated: number;
   msgs: VMsg[]; loaded: boolean;
+  draft: string; att: Att[];
   busy: boolean; stop: boolean;
   turn?: string;
   live: { steps: Step[]; now: string } | null; // ход в работе: сделанные шаги и текущее действие
 };
 const newChat = (c?: { id: number; title: string; updated: number }): Chat =>
-  ({ id: c?.id ?? 0, title: c?.title ?? '', updated: c?.updated ?? Date.now(), msgs: [], loaded: !c, busy: false, stop: false, live: null });
+  ({ id: c?.id ?? 0, title: c?.title ?? '', updated: c?.updated ?? Date.now(), msgs: [], loaded: !c, draft: '', att: [], busy: false, stop: false, live: null });
 
 let O: Opts;
 const V = {
@@ -55,7 +57,7 @@ const V = {
   chats: [] as Chat[], // сохранённые чаты, свежие сверху
   cur: newChat(), // открытый чат
   face: 'grin' as Face,
-  att: [] as Att[], // вложения, ждущие отправки
+  scratch: null as Chat | null,
   showSide: true,
   pc: null as { mode: PcMode; workspace: string } | null,
   outs: new Map<string, string>(), // вывод блоков кода, запущенных кнопкой
@@ -70,7 +72,7 @@ export function closeVerity() { V.open = false; }
 export function resetVerity() {
   session++;
   for (const ch of V.chats) ch.stop = true;
-  Object.assign(V, { open: false, listed: false, loading: false, chats: [], cur: newChat(), face: 'grin', att: [] });
+  Object.assign(V, { open: false, listed: false, loading: false, chats: [], cur: newChat(), face: 'grin', scratch: null });
   V.outs.clear();
   stopPranks();
 }
@@ -176,7 +178,7 @@ export function verityRow(filter: string) {
 export async function openVerity() {
   if (!enabled()) return;
   V.open = true;
-  if (matchMedia('(max-width: 760px)').matches) V.showSide = false; // на телефоне панель закрыла бы весь чат
+  if (matchMedia('(max-width: 1100px)').matches) V.showSide = false;
   pcInfo();
   if (!V.listed && !V.loading) {
     V.loading = true;
@@ -185,7 +187,10 @@ export async function openVerity() {
       const r = await O.api('/api/verity');
       mergeChats(r.chats);
       // открытый сейчас чат (в том числе работающий) не подменяем
-      if (!V.cur.id && !V.cur.msgs.length && r.chat) V.cur = V.chats.find((c) => c.id === r.chat) ?? V.cur;
+      if (!V.cur.id && !V.cur.msgs.length && !V.cur.draft && !V.cur.att.length && r.chat) {
+        V.cur = V.chats.find((c) => c.id === r.chat) ?? V.cur;
+        syncInput();
+      }
       const c = V.chats.find((x) => x.id === r.chat);
       if (c && !c.busy) { c.msgs = r.messages; c.loaded = true; }
       if (c) resumeChat(c);
@@ -225,10 +230,11 @@ async function loadChat(c: Chat) {
 // переключиться на чат (0 — новый пустой)
 export function openVerityChat(id: number) {
   if (!id) {
-    if (V.cur.id || V.cur.msgs.length) V.cur = newChat();
+    if (V.cur.id || V.cur.msgs.length) V.cur = V.scratch ?? newChat();
   } else {
     const c = V.chats.find((x) => x.id === id);
     if (!c) return;
+    if (!V.cur.id && !V.cur.msgs.length) V.scratch = V.cur;
     V.cur = c;
     loadChat(c);
   }
@@ -236,8 +242,9 @@ export function openVerityChat(id: number) {
   drawMsgs();
   drawSide();
   drawTop();
-  document.querySelector<HTMLTextAreaElement>('#vchat textarea')?.focus();
-  if (matchMedia('(max-width: 760px)').matches && V.showSide) toggleVeritySide();
+  syncInput();
+  if (!matchMedia('(pointer: coarse)').matches) document.querySelector<HTMLTextAreaElement>('#vchat textarea')?.focus();
+  if (matchMedia('(max-width: 1100px)').matches && V.showSide) toggleVeritySide();
 }
 
 export async function deleteVerityChat(id: number) {
@@ -247,7 +254,10 @@ export async function deleteVerityChat(id: number) {
     const r = await O.api('/api/verity/chats/delete', { chat: id });
     c.stop = true;
     mergeChats(r.chats);
-    if (V.cur === c) V.cur = V.chats[0] ?? newChat();
+    if (V.cur === c) {
+      V.cur = V.chats[0] ?? V.scratch ?? newChat();
+      syncInput();
+    }
     loadChat(V.cur);
     drawMsgs();
     drawSide();
@@ -322,6 +332,18 @@ const SUGGEST = ['Что ты умеешь?', 'Как сменить парол�
 const SUGGEST_PC = ['Что ты умеешь?', 'Напиши игру «Змейка» на Python и запусти', 'Открой калькулятор', 'Что лежит у меня на рабочем столе?'];
 
 // вызывается при каждой перерисовке «главной» области; разметку строим один раз, чтобы не терять набранный текст
+function syncInput() {
+  const ta = document.querySelector<HTMLTextAreaElement>('#vchat textarea');
+  if (!ta) return;
+  ta.value = V.cur.draft;
+  resizeInput(ta);
+  drawStaged();
+}
+function resizeInput(ta: HTMLTextAreaElement) {
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, 300) + 'px';
+}
+
 export function renderVerity() {
   const chat = document.getElementById('chat')!;
   const pers = hasPersonality();
@@ -334,17 +356,17 @@ export function renderVerity() {
           <div class="composer">
             <button type="button" class="att-btn" id="vattach" title="Прикрепить: фото, видео, аудио, PDF, код и текст">${O.ic('attach', 24)}</button>
             <input type="file" id="vfile" multiple hidden>
-            <textarea rows="1" maxlength="2000" placeholder="${pers ? 'Спросить Верити о чём угодно или кинуть ссылку' : 'Спросить ИИ-помощника о чём угодно или кинуть ссылку'}"></textarea>
-            <button type="submit" class="v-go" title="Отправить">${O.ic('arrowIn', 22)}</button>
+            <textarea rows="1" maxlength="2000" aria-label="Сообщение помощнику" enterkeyhint="${O.enterSends() ? 'send' : 'enter'}" placeholder="${pers ? 'Спросить Верити' : 'Спросить помощника'}"></textarea>
+            <button type="submit" class="v-go" title="Отправить" aria-label="Отправить">${O.ic('send', 19)}</button>
           </div>
           <div class="v-hint">${pers ? 'Верити — нейросеть и может ошибаться.' : 'ИИ-помощник — нейросеть и может ошибаться.'}</div>
         </form>
       </div>`;
     const ta = chat.querySelector('textarea')!;
-    const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
-    ta.addEventListener('input', grow);
+    const grow = () => resizeInput(ta);
+    ta.addEventListener('input', () => { V.cur.draft = ta.value; grow(); });
     ta.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(ta, grow); }
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (O.enterSends() || e.ctrlKey || e.metaKey)) { e.preventDefault(); send(ta, grow); }
     });
     (chat.querySelector('#send') as HTMLFormElement).onsubmit = (e) => { e.preventDefault(); send(ta, grow); };
     chat.querySelector('#msgs')!.addEventListener('click', (e) => {
@@ -372,8 +394,8 @@ export function renderVerity() {
       addFiles([...e.dataTransfer.files]);
     });
     drawMsgs();
-    drawStaged();
-    ta.focus();
+    syncInput();
+    if (!matchMedia('(pointer: coarse)').matches) ta.focus();
   } else {
     const vc = document.getElementById('vchat');
     if (vc) {
@@ -381,7 +403,7 @@ export function renderVerity() {
       vc.classList.toggle('v-calm-chat', !pers);
     }
     const ta = chat.querySelector('textarea');
-    if (ta) ta.placeholder = pers ? 'Спросить Верити о чём угодно или кинуть ссылку' : 'Спросить ИИ-помощника о чём угодно или кинуть ссылку';
+    if (ta) ta.placeholder = pers ? 'Спросить Верити' : 'Спросить помощника';
     const hint = chat.querySelector('.v-hint');
     if (hint) hint.textContent = pers ? 'Верити — нейросеть и может ошибаться.' : 'ИИ-помощник — нейросеть и может ошибаться.';
     drawMsgs();
@@ -402,12 +424,12 @@ function drawTop() {
     ${O.back}<div class="tb-title v-title"><span class="v-av">${av}</span><b>${title}</b><i class="${tagClass}">ИИ</i>
       <span class="v-sub" style="font-size:12px;color:var(--muted);margin-left:8px;">${O.esc(V.cur.title || (V.cur.id ? 'Чат' : 'Новый чат'))}</span></div>
     <div class="tb-actions">
-      <button class="tb-btn v-newbtn" data-act="vnew" title="Новый чат — прошлый не потеряется">${O.ic('plus', 20)}<span>Новый чат</span></button>
-      <button class="tb-btn" data-act="apps" title="Мои приложения">${O.ic('code', 20)}</button>
-      <button class="tb-btn ${pers ? 'on' : ''}" data-act="vpersonality" title="${pers ? 'Личность Верити: включена (нажмите, чтобы выключить)' : 'Личность Верити: выключена (нажмите, чтобы включить)'}">
-        ${pers ? '🎭 Личность' : '🤖 Спокойный'}
+      <button class="tb-btn v-newbtn" data-act="vnew" title="Новый чат" aria-label="Новый чат">${O.ic('plus', 20)}<span>Новый чат</span></button>
+      <button class="tb-btn" data-act="apps" title="Мои приложения" aria-label="Мои приложения">${O.ic('code', 20)}</button>
+      <button class="tb-btn v-mode ${pers ? 'on' : ''}" data-act="vpersonality" aria-pressed="${pers}" title="${pers ? 'Отключить личность Верити' : 'Включить личность Верити'}">
+        ${O.ic('logo', 16)}<span>${pers ? 'Верити' : 'Спокойный'}</span>
       </button>
-      <button class="tb-btn ${V.showSide ? 'on' : ''}" data-act="vside" title="${V.showSide ? 'Скрыть инфо' : 'Показать инфо'}">${O.ic('account', 22)}</button>
+      <button class="tb-btn ${V.showSide ? 'on' : ''}" data-act="vside" aria-expanded="${V.showSide}" aria-label="История и настройки помощника" title="История и настройки помощника">${O.ic('account', 22)}</button>
     </div>`;
 }
 
@@ -626,16 +648,11 @@ function drawMsgs() {
     : (pers ? SUGGEST : ['Что ты умеешь?', 'Как сменить пароль?', 'Помоги с кодом', 'Помоги с учёбой']);
   const introAv = pers ? verityFace(V.face, 96, 'v-big') : aiAvatar(96, 'v-big');
   const introTitle = pers ? 'Верити™' : 'ИИ-помощник';
-  const introSub = pers ? 'помощник Startrack' : 'виртуальный ассистент Startrack';
   const introDesc = pers
-    ? `Я — Верити. Помогу с учёбой, кодом, играми и самим мессенджером. Кидай фото, видео, аудио, файлы и ссылки — разберусь.
-    ${V.pc ? 'Код я могу сам написать, запустить и проверить, открыть нужную программу или найти файл у тебя на компьютере.' : ''}
-    Отвечаю по делу и честно. Как ко мне — так и я к тебе.`
-    : `Привет! Я виртуальный ассистент Startrack. Помогу с учёбой, кодом, играми и самим мессенджером. Присылай фото, видео, аудио, файлы и ссылки — разберусь.
-    ${V.pc ? 'Код я могу написать, запустить и проверить, открыть нужную программу или найти файл на компьютере.' : ''}
-    Чем могу помочь?`;
+    ? 'Я Верити. Могу помочь с игрой, учёбой или кодом. Пришлите вопрос, ссылку или файл.'
+    : 'Помогу с играми, кодом и настройками Startrack. К вопросу можно приложить файл или ссылку.';
 
-  let html = `<div class="intro v-intro ${pers ? '' : 'v-intro-calm'}">${introAv}<h1>${introTitle}</h1><div class="intro-u">${introSub}</div>
+  let html = `<div class="intro v-intro ${pers ? '' : 'v-intro-calm'}">${introAv}<h1>${introTitle}</h1>
     <p>${introDesc}</p>
     ${V.cur.msgs.length ? '' : `<div class="v-chips ${pers ? '' : 'v-chips-calm'}">${sug.map((s) => `<button type="button" data-ask="${O.esc(s)}">${O.esc(s)}</button>`).join('')}</div>`}</div>`;
   let prev: VMsg | undefined;
@@ -646,7 +663,7 @@ function drawMsgs() {
   if (V.cur.busy) html += liveHtml();
   if (!V.cur.loaded) html += '<div class="muted v-load">Загружаю переписку…</div>';
   box.innerHTML = html;
-  box.scrollTop = box.scrollHeight;
+  box.scrollTop = V.cur.msgs.length ? box.scrollHeight : 0;
 }
 
 // ---------- вложения ----------
@@ -664,29 +681,30 @@ const dataUrl = (f: Blob) => new Promise<string>((resolve, reject) => {
 });
 
 async function addFiles(list: File[]) {
+  const target = V.cur;
   for (const f of list) {
-    if (V.att.length >= 8) { O.toast('Не больше 8 вложений за раз'); break; }
+    if (target.att.length >= 8) { O.toast('Не больше 8 вложений за раз'); break; }
     const big = (what: string) => O.toast(`«${f.name}»: ${what} больше ${MAX_MEDIA / 1e6} МБ Верити не возьмёт`);
     try {
-      if (f.type.startsWith('image/')) V.att.push({ kind: 'image', name: f.name, size: 0, thumb: await shrink(f) });
+      if (f.type.startsWith('image/')) target.att.push({ kind: 'image', name: f.name, size: 0, thumb: await shrink(f) });
       else if (f.type.startsWith('video/')) {
         const frames = await videoFrames(f);
         if (!frames.length) throw new Error('no frames');
         const whole = f.size <= MAX_MEDIA;
-        V.att.push({ kind: 'video', name: f.name, size: whole ? f.size : 0, thumb: frames[0], frames, data: whole ? await dataUrl(f) : undefined });
+        target.att.push({ kind: 'video', name: f.name, size: whole ? f.size : 0, thumb: frames[0], frames, data: whole ? await dataUrl(f) : undefined });
         if (!whole) O.toast(`«${f.name}» большое — Верити посмотрит только кадры, без звука`);
       } else if (f.type.startsWith('audio/') || f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
         if (f.size > MAX_MEDIA) { big(f.type.startsWith('audio/') ? 'аудио' : 'PDF'); continue; }
-        V.att.push({ kind: f.type.startsWith('audio/') ? 'audio' : 'pdf', name: f.name, size: f.size, data: await dataUrl(f) });
+        target.att.push({ kind: f.type.startsWith('audio/') ? 'audio' : 'pdf', name: f.name, size: f.size, data: await dataUrl(f) });
       } else if (f.type.startsWith('text/') || /json|xml|javascript/.test(f.type) || TEXT_EXT.test(f.name)) {
         if (f.size > 1e6) { O.toast(`«${f.name}»: текстовый файл больше 1 МБ — слишком длинный`); continue; }
-        V.att.push({ kind: 'text', name: f.name, size: 0, text: await f.text() });
+        target.att.push({ kind: 'text', name: f.name, size: 0, text: await f.text() });
       } else O.toast(`«${f.name}»: такие файлы Верити пока не открывает${V.pc ? ' — но может прочитать его с диска, если скажешь путь' : ''}`);
     } catch { O.toast(`Не удалось прочитать «${f.name}»`); }
   }
   let total = 0;
-  V.att = V.att.filter((a) => (total += a.size) <= MAX_TOTAL || (O.toast(`«${a.name}» не влез: вложения больше ${MAX_TOTAL / 1e6} МБ`), false));
-  drawStaged();
+  target.att = target.att.filter((a) => (total += a.size) <= MAX_TOTAL || (O.toast(`«${a.name}» не влез: вложения больше ${MAX_TOTAL / 1e6} МБ`), false));
+  if (target === V.cur) drawStaged();
 }
 
 // уменьшаем до 1024px и жмём в JPEG — чтобы быстро дошло до нейросети
@@ -742,24 +760,26 @@ function videoFrames(file: File, n = 6): Promise<string[]> {
 function drawStaged() {
   const box = document.querySelector<HTMLElement>('.v-staged');
   if (!box) return;
-  box.hidden = !V.att.length;
+  box.hidden = !V.cur.att.length;
   const icon = (a: Att) => O.ic(a.kind === 'audio' ? 'music' : 'file', 22);
-  box.innerHTML = V.att.map((a, i) => `<div class="v-chip-att ${a.thumb ? 'pic' : ''}" title="${O.esc(a.name)}">
+  box.innerHTML = V.cur.att.map((a, i) => `<div class="v-chip-att ${a.thumb ? 'pic' : ''}" title="${O.esc(a.name)}">
       ${a.thumb ? `<img src="${a.thumb}" alt="">${a.kind === 'video' ? `<i class="v-play">${O.ic('play', 16)}</i>` : ''}` : `${icon(a)}<span>${O.esc(a.name)}</span>`}
       <button type="button" class="v-unstage" data-i="${i}" title="Убрать">${O.ic('close', 14)}</button></div>`).join('');
-  box.querySelectorAll<HTMLElement>('.v-unstage').forEach((b) => b.addEventListener('click', () => { V.att.splice(Number(b.dataset.i), 1); drawStaged(); }));
+  box.querySelectorAll<HTMLElement>('.v-unstage').forEach((b) => b.addEventListener('click', () => { V.cur.att.splice(Number(b.dataset.i), 1); drawStaged(); }));
 }
 
 // ---------- отправка и работа ----------
 async function send(ta: HTMLTextAreaElement, grow: () => void) {
   const ch = V.cur;
   const text = ta.value.trim();
-  const att = V.att;
+  const att = ch.att;
   if (!text && !att.length) return;
   if (ch.busy) return O.toast('Верити ещё отвечает в этом чате — можно открыть новый чат');
   ta.value = '';
+  ch.draft = '';
+  if (V.scratch === ch) V.scratch = null;
   grow();
-  V.att = [];
+  ch.att = [];
   drawStaged();
   const mine: VMsg = {
     id: -Date.now(), role: 'user', text, face: null, prank: null, created: Date.now(),
@@ -820,7 +840,11 @@ async function send(ta: HTMLTextAreaElement, grow: () => void) {
     if (!ch.turn) {
       ch.msgs = ch.msgs.filter((m) => m !== mine);
       if (!ch.id && !ch.msgs.length) V.chats = V.chats.filter((c) => c !== ch); // новый чат так и не создался
-      if (shown() && !ta.value) { ta.value = text; grow(); V.att = att; drawStaged(); }
+      if (!ch.draft && !ch.att.length) {
+        ch.draft = text;
+        ch.att = att;
+        if (shown()) syncInput();
+      }
     }
     redraw();
     O.toast((err as Error).message);

@@ -7,6 +7,7 @@ export type EditableMessage = {
   created?: number;
   edited?: number | null;
   pinned?: boolean;
+  poll?: unknown;
   kind?: string | null;
   sname?: string;
   file?: { name: string; type?: string } | null;
@@ -33,13 +34,17 @@ export type MsgEditPinOptions = {
   token?: () => string;
   me: () => string | number;
   getMessages: () => EditableMessage[];
-  getForwardTargets?: () => ForwardTarget[];
+  getForwardTargets?: (hasFile: boolean) => ForwardTarget[];
+  onForwarded?: (message: any) => void;
   getUserName?: (id: string | number) => string;
   getUserAvatar?: (id: string | number) => string | null | undefined;
   renderText?: (text: string) => string;
   jumpToMessage?: (msgId: string) => void;
   toast?: (msg: string) => void;
   onEdited?: (msgId: string, text: string, edited: number) => void;
+  onEditEnd?: () => void;
+  enterSends?: () => boolean;
+  canUnpin?: () => boolean;
   onPinChange?: (msgId: string, pinned: boolean) => void;
   onBookmarkChange?: (msgId: string, saved: boolean) => void;
 };
@@ -167,7 +172,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
   const startEdit = (msgId: string, currentText: string, msgEl: HTMLElement): void => {
     cancelEdit();
 
-    const p = msgEl.querySelector<HTMLParagraphElement>(':scope > p');
+    const p = msgEl.querySelector<HTMLElement>(':scope > p, :scope > .md-body');
     const prevDisplay = p ? p.style.display : '';
     if (p) p.style.display = 'none';
 
@@ -176,11 +181,11 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
     wrap.dataset.editMsg = msgId;
     wrap.innerHTML = `
       <div class="mep-editor-box">
-        <textarea rows="1" spellcheck="true" aria-label="Редактировать сообщение"></textarea>
+        <textarea rows="1" maxlength="4000" spellcheck="true" aria-label="Редактировать сообщение"></textarea>
       </div>
       <div class="mep-editor-hint">
-        <span>Escape —</span><button type="button" data-ed="cancel">отмена</button>
-        <span>· Enter —</span><button type="button" data-ed="save">сохранить</button>
+        <button type="button" data-ed="cancel">Отмена<span> · Esc</span></button>
+        <button type="button" data-ed="save">Сохранить<span> · ${opts.enterSends?.() === false ? 'Ctrl + ' : ''}Enter</span></button>
       </div>
       <div class="mep-editor-err" hidden></div>
     `;
@@ -200,8 +205,10 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
     let saving = false;
 
     const cleanup = () => {
+      const visible = wrap.isConnected;
       wrap.remove();
       if (p) p.style.display = prevDisplay;
+      if (visible && opts.onEditEnd) queueMicrotask(opts.onEditEnd);
       if (activeEditCleanup === cleanup) activeEditCleanup = null;
     };
     activeEditCleanup = cleanup;
@@ -232,8 +239,8 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
         const finalText = typeof res?.text === 'string' ? res.text : next;
         const editedTs = typeof res?.edited === 'number' ? res.edited : Date.now();
         cleanup();
-        applyMessageTextToDom(msgEl, finalText, editedTs);
-        opts.onEdited?.(msgId, finalText, editedTs);
+        if (opts.onEdited) opts.onEdited(msgId, finalText, editedTs);
+        else applyMessageTextToDom(msgEl, finalText, editedTs);
       } catch (err) {
         saving = false;
         ta.disabled = false;
@@ -255,7 +262,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
         ev.preventDefault();
         ev.stopPropagation();
         cleanup();
-      } else if (ev.key === 'Enter' && !ev.shiftKey) {
+      } else if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && (opts.enterSends?.() !== false || ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
         void save();
       }
@@ -280,7 +287,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
     const list = opts.getMessages();
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
-      if (!m || m.kind) continue;
+      if (!m || m.kind || m.poll) continue;
       if (String(m.sender) !== meStr) continue;
       if (!m.text) continue;
       const msgId = String(m.id);
@@ -295,7 +302,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
 
   const onMessageEdited = (ev: { id: string | number; text: string; edited: number }): void => {
     const msgId = String(ev.id);
-    opts.onEdited?.(msgId, ev.text, ev.edited);
+    if (opts.onEdited) return opts.onEdited(msgId, ev.text, ev.edited);
     const msgEl = document.querySelector<HTMLElement>(`[data-mid="${cssEscape(msgId)}"]`);
     if (!msgEl) return;
     // If user isn't actively editing this exact message, update DOM immediately
@@ -430,7 +437,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
             ? `<img src="${esc(avUrl)}" alt="">`
             : esc(initials);
           const textHtml = m.text
-            ? `<p class="mep-pin-text">${opts.renderText ? opts.renderText(m.text) : esc(m.text)}</p>`
+            ? `<div class="mep-pin-text">${opts.renderText ? opts.renderText(m.text) : esc(m.text)}</div>`
             : '';
           const attHtml = m.file?.name
             ? `<div class="mep-pin-att">${FILE_SVG}<span>${esc(m.file.name)}</span></div>`
@@ -443,7 +450,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
                 <time class="mep-pin-time">${esc(formatShortTime(m.created))}</time>
                 <div class="mep-pin-actions">
                   <button type="button" class="mep-jump-btn" data-pin-jump="${esc(mid)}">Перейти</button>
-                  <button type="button" class="mep-unpin-btn" data-pin-unpin="${esc(mid)}" title="Открепить" aria-label="Открепить">${CLOSE_SVG}</button>
+                  ${opts.canUnpin?.() === false ? '' : `<button type="button" class="mep-unpin-btn" data-pin-unpin="${esc(mid)}" title="Открепить" aria-label="Открепить">${CLOSE_SVG}</button>`}
                 </div>
               </div>
               ${textHtml}
@@ -485,8 +492,9 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
   const openForwardModal = (msgId: string): void => {
     activeModalClose?.();
 
-    const targets = opts.getForwardTargets ? opts.getForwardTargets() : [];
     const srcMsg = opts.getMessages().find((m) => String(m.id) === String(msgId));
+    const targets = opts.getForwardTargets?.(!!srcMsg?.file) ?? [];
+    const pendingKeys = new Set<string>();
     const srcAuthor = srcMsg
       ? (opts.getUserName ? opts.getUserName(srcMsg.sender) : srcMsg.sname || String(srcMsg.sender))
       : '';
@@ -570,6 +578,7 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
         for (const item of items) {
           const key = `${item.type}:${item.id}`;
           const isSent = sentKeys.has(key);
+          const pending = pendingKeys.has(key);
           const icContent =
             item.type === 'channel'
               ? '#'
@@ -585,8 +594,8 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
               </div>
               <button type="button" class="mep-fwd-send${isSent ? ' sent' : ''}"
                 data-fwd-type="${item.type}" data-fwd-id="${esc(String(item.id))}"
-                ${isSent ? 'disabled' : ''}>
-                ${isSent ? 'Отправлено ✓' : 'Отправить'}
+                ${isSent || pending ? 'disabled' : ''}>
+                ${isSent ? 'Отправлено ✓' : pending ? '…' : 'Отправить'}
               </button>
             </div>
           `);
@@ -601,6 +610,8 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
       const type = btn.dataset.fwdType as ForwardTarget['type'];
       const targetId = btn.dataset.fwdId!;
       const key = `${type}:${targetId}`;
+      if (pendingKeys.has(key) || sentKeys.has(key)) return;
+      pendingKeys.add(key);
       btn.disabled = true;
       btn.textContent = '…';
 
@@ -610,14 +621,14 @@ export function initMsgEditPin(opts: MsgEditPinOptions): MsgEditPinApi {
       else body.toChannel = coerceId(targetId);
 
       try {
-        await opts.api('/api/messages/forward', body);
+        const result = await opts.api('/api/messages/forward', body);
         sentKeys.add(key);
-        btn.classList.add('sent');
-        btn.textContent = 'Отправлено ✓';
+        if (result?.message) opts.onForwarded?.(result.message);
       } catch (err) {
-        btn.disabled = false;
-        btn.textContent = 'Отправить';
         opts.toast?.((err as Error)?.message || 'Не удалось переслать сообщение');
+      } finally {
+        pendingKeys.delete(key);
+        if (overlay.isConnected) draw();
       }
     });
 

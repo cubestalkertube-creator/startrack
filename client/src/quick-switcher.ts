@@ -15,6 +15,7 @@ export type QuickSwitcherItem = {
 export type QuickSwitcherOptions = {
   getItems: () => QuickSwitcherItem[];
   onOpenSearch?: () => void;
+  onOpenSettings?: () => void;
   onCycleConv?: (dir: -1 | 1) => void;
   onToggleMute?: () => void;
   onToggleDeafen?: () => void;
@@ -71,25 +72,44 @@ const SHORTCUTS: { desc: string; keys: string[] }[] = [
   { desc: 'Поиск сообщений', keys: ['Ctrl', 'F'] },
   { desc: 'Предыдущий чат / канал', keys: ['Alt', '↑'] },
   { desc: 'Следующий чат / канал', keys: ['Alt', '↓'] },
-  { desc: 'Вкл / выкл микрофон', keys: ['Ctrl', 'Shift', 'M'] },
-  { desc: 'Вкл / выкл звук (Deafen)', keys: ['Ctrl', 'Shift', 'D'] },
+  { desc: 'Микрофон', keys: ['Ctrl', 'Shift', 'M'] },
+  { desc: 'Звук звонка', keys: ['Ctrl', 'Shift', 'D'] },
+  { desc: 'Настройки', keys: ['Ctrl', ','] },
   { desc: 'Горячие клавиши', keys: ['Ctrl', '/'] },
-  { desc: 'Редактировать последнее', keys: ['↑'] },
+  { desc: 'Изменить последнее сообщение', keys: ['↑'] },
+  { desc: 'Отправить сообщение', keys: ['Ctrl', 'Enter'] },
   { desc: 'Перенос строки', keys: ['Shift', 'Enter'] },
   { desc: 'Закрыть окно', keys: ['Esc'] },
 ];
 
 export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi {
   const esc = opts.esc ?? defaultEsc;
-  let activeOverlay: HTMLElement | null = null;
+  let activeOverlay: HTMLDialogElement | null = null;
   let activeMode: 'switcher' | 'shortcuts' | null = null;
 
   function close(): void {
     if (activeOverlay) {
+      activeOverlay.close();
       activeOverlay.remove();
       activeOverlay = null;
       activeMode = null;
     }
+  }
+
+  function makeDialog(title: string) {
+    const overlay = document.createElement('dialog');
+    overlay.className = 'qs-overlay';
+    overlay.setAttribute('aria-label', title);
+    overlay.addEventListener('cancel', e => { e.preventDefault(); close(); });
+    overlay.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    }, true);
+    overlay.addEventListener('pointerdown', e => { if (e.target === overlay) close(); });
+    return overlay;
   }
 
   function open(): void {
@@ -100,17 +120,17 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
     close();
     activeMode = 'switcher';
 
-    const overlay = document.createElement('div');
-    overlay.className = 'qs-overlay';
+    const overlay = makeDialog('Быстрый переход');
     overlay.innerHTML =
-      `<section class="qs-modal" role="dialog" aria-modal="true" aria-label="Быстрый переход">` +
+      `<section class="qs-modal">` +
       `<div class="qs-input-wrap">` +
-      `<input class="qs-input" type="text" placeholder="Куда перейти? (# канал, @ друг, ! голос, * сервер)" autocomplete="off" spellcheck="false">` +
+      `<input class="qs-input" type="text" role="combobox" aria-label="Беседа или канал" aria-expanded="true" aria-controls="qs-results" placeholder="Куда перейти?" autocomplete="off" spellcheck="false">` +
+      `<button type="button" class="ks-close" aria-label="Закрыть">×</button>` +
       `</div>` +
-      `<div class="qs-list" role="listbox"></div>` +
+      `<div class="qs-list" id="qs-results" role="listbox" aria-label="Результаты"></div>` +
       `<footer class="qs-foot">` +
       `<span><kbd>↑</kbd> <kbd>↓</kbd> выбор &nbsp; <kbd>Enter</kbd> открыть &nbsp; <kbd>Esc</kbd> закрыть</span>` +
-      `<span>Фильтры: <b>#</b> <b>@</b> <b>!</b> <b>*</b></span>` +
+      `<span><b>#</b> канал · <b>@</b> друг · <b>!</b> голос · <b>*</b> сервер</span>` +
       `</footer>` +
       `</section>`;
 
@@ -165,6 +185,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
 
     const renderList = () => {
       if (!filtered.length) {
+        input.removeAttribute('aria-activedescendant');
         listEl.innerHTML = `<div class="qs-empty">Ничего не найдено</div>`;
         return;
       }
@@ -177,7 +198,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
           const onlineDot = item.online ? `<span class="qs-badge-dot" aria-hidden="true"></span>` : '';
           const subHtml = item.subtitle ? `<span class="qs-sub">${esc(item.subtitle)}</span>` : '';
           return (
-            `<button type="button" class="qs-item${idx === selectedIdx ? ' active' : ''}" role="option" aria-selected="${idx === selectedIdx}" data-qs-idx="${idx}">` +
+            `<button type="button" class="qs-item${idx === selectedIdx ? ' active' : ''}" id="qs-result-${idx}" tabindex="-1" role="option" aria-selected="${idx === selectedIdx}" data-qs-idx="${idx}">` +
             `<span class="qs-badge">${meta.badge}${onlineDot}</span>` +
             `<span class="qs-meta"><span class="qs-name">${esc(item.name)}</span>${subHtml}</span>` +
             `${unreadHtml}` +
@@ -187,6 +208,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
         })
         .join('');
 
+      input.setAttribute('aria-activedescendant', 'qs-result-' + selectedIdx);
       const activeBtn = listEl.querySelector<HTMLElement>('.qs-item.active');
       activeBtn?.scrollIntoView({ block: 'nearest' });
     };
@@ -204,6 +226,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
     });
 
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (filtered.length) {
@@ -219,9 +242,6 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
       } else if (e.key === 'Enter') {
         e.preventDefault();
         pick(selectedIdx);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        close();
       }
     });
 
@@ -231,8 +251,12 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
       const idx = Number(btn.dataset.qsIdx);
       if (idx !== selectedIdx) {
         selectedIdx = idx;
-        listEl.querySelectorAll('.qs-item.active').forEach((el) => el.classList.remove('active'));
+        const prev = listEl.querySelector('.qs-item.active');
+        prev?.classList.remove('active');
+        prev?.setAttribute('aria-selected', 'false');
         btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
+        input.setAttribute('aria-activedescendant', btn.id);
       }
     });
 
@@ -241,12 +265,10 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
       if (btn) pick(Number(btn.dataset.qsIdx));
     });
 
-    overlay.addEventListener('mousedown', (e) => {
-      if (e.target === overlay) close();
-    });
-
+    overlay.querySelector('.ks-close')?.addEventListener('click', close);
     document.body.appendChild(overlay);
     activeOverlay = overlay;
+    overlay.showModal();
     filterAndRender();
     input.focus();
   }
@@ -259,8 +281,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
     close();
     activeMode = 'shortcuts';
 
-    const overlay = document.createElement('div');
-    overlay.className = 'qs-overlay';
+    const overlay = makeDialog('Горячие клавиши');
     const rows = SHORTCUTS.map(
       (s) =>
         `<div class="ks-row">` +
@@ -270,49 +291,48 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
     ).join('');
 
     overlay.innerHTML =
-      `<section class="ks-modal" role="dialog" aria-modal="true" aria-label="Горячие клавиши">` +
+      `<section class="ks-modal">` +
       `<header class="ks-head"><h3>Горячие клавиши</h3><button type="button" class="ks-close" aria-label="Закрыть">×</button></header>` +
       `<div class="ks-grid">${rows}</div>` +
       `</section>`;
 
     overlay.querySelector('.ks-close')?.addEventListener('click', close);
-    overlay.addEventListener('mousedown', (e) => {
-      if (e.target === overlay) close();
-    });
-
     document.body.appendChild(overlay);
     activeOverlay = overlay;
-    overlay.querySelector<HTMLButtonElement>('.ks-close')?.focus();
+    overlay.showModal();
   }
 
   const onGlobalKeydown = (e: KeyboardEvent) => {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    if (e.key === 'Escape' && activeOverlay) {
+    if (e.defaultPrevented || e.isComposing || (!mod && !e.altKey)) return;
+    if (mod && !e.altKey && !e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
+      e.preventDefault();
+      openShortcuts();
+      return;
+    }
+    const blocked = document.querySelector('.settings, .dlg-bg, .tp-modal-backdrop, .tp-drawer, .srv-modal-bg, .lightbox');
+    if (blocked && !e.shiftKey) return;
+    if (mod && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma') && opts.onOpenSettings) {
       e.preventDefault();
       close();
+      opts.onOpenSettings();
       return;
     }
 
-    if (mod && !e.altKey && !e.shiftKey && key === 'k') {
+    if (mod && !e.altKey && !e.shiftKey && (key === 'k' || e.code === 'KeyK')) {
       e.preventDefault();
       open();
       return;
     }
 
-    if (mod && !e.altKey && !e.shiftKey && key === 'f') {
+    if (mod && !e.altKey && !e.shiftKey && (key === 'f' || e.code === 'KeyF')) {
       if (opts.onOpenSearch) {
         e.preventDefault();
         close();
         opts.onOpenSearch();
       }
-      return;
-    }
-
-    if (mod && !e.altKey && !e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
-      e.preventDefault();
-      openShortcuts();
       return;
     }
 
@@ -332,7 +352,7 @@ export function initQuickSwitcher(opts: QuickSwitcherOptions): QuickSwitcherApi 
       return;
     }
 
-    if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    if (!activeOverlay && e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       if (opts.onCycleConv) {
         e.preventDefault();
         opts.onCycleConv(e.key === 'ArrowUp' ? -1 : 1);

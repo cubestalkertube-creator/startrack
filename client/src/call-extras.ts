@@ -1,5 +1,7 @@
 import './call-extras.css';
-import { Track, type Room } from 'livekit-client';
+import type { Room } from 'livekit-client';
+import { publishCapture } from './capture';
+import { ic } from './icons';
 
 export type VoiceMode = 'vad' | 'ptt';
 export type SignalLevel = 'good' | 'fair' | 'poor' | 'none';
@@ -20,6 +22,8 @@ export interface CallExtrasOpts {
   isMuted?: () => boolean;
   isDeafened?: () => boolean;
   isServerMuted?: () => boolean;
+  onMicFailure?: (error: Error) => void;
+  onMissingMic?: () => boolean;
   toast?: (msg: string) => void;
   onCameraChange?: (enabled: boolean) => void;
   onPttChange?: (active: boolean) => void;
@@ -43,6 +47,8 @@ export interface CallExtrasApi {
   setPttKey: (code: string) => void;
   formatKeyCode: (code: string) => string;
   isPttActive: () => boolean;
+  engagePtt: () => void;
+  releasePtt: (immediate?: boolean) => void;
   startKeybindRecorder: (buttonEl: HTMLElement, onRecorded?: (code: string) => void) => () => void;
   renderPttSettings: (container: HTMLElement) => void;
   openPttPopover: (anchorEl: HTMLElement) => void;
@@ -64,10 +70,10 @@ const KEY_PTT_KEY = 'st_ptt_key';
 const KEY_CAM_DEVICE = 'st_cam_device';
 const PTT_RELEASE_GRACE_MS = 120;
 
-const IC_CAM = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>`;
-const IC_CHECK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
-const IC_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
-const IC_MIC = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
+const IC_CAM = ic('camera', 16);
+const IC_CHECK = ic('check', 15);
+const IC_CLOSE = ic('close', 16);
+const IC_MIC = ic('mic', 16);
 
 function storageGet(key: string): string | null {
   try {
@@ -103,7 +109,7 @@ function isEditableTarget(el: EventTarget | null): boolean {
 
 export function formatKeyCode(code: string): string {
   if (!code) return 'V';
-  if (code === 'Space') return 'Space';
+  if (code === 'Space') return 'Пробел';
   if (code.startsWith('Key') && code.length === 4) return code.slice(3);
   if (code.startsWith('Digit') && code.length === 6) return code.slice(5);
   const map: Record<string, string> = {
@@ -263,47 +269,50 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
   }
 
   async function setCameraDevice(deviceId: string): Promise<void> {
+    const room = opts.getRoom();
+    if (room && !await room.switchActiveDevice('videoinput', deviceId, !!deviceId)) {
+      throw new Error('Не удалось переключить камеру.');
+    }
     selectedCameraId = deviceId;
     storageSet(KEY_CAM_DEVICE, deviceId);
-    const room = opts.getRoom();
-    if (!room || !room.localParticipant.isCameraEnabled) return;
-    try {
-      await room.switchActiveDevice('videoinput', deviceId);
-    } catch {
-      // Fallback: re-enable camera with new deviceId
-      try {
-        await room.localParticipant.setCameraEnabled(true, deviceId ? { deviceId } : undefined);
-      } catch (err) {
-        toast((err as Error).message || 'Failed to switch camera');
-      }
-    }
   }
 
+  const pendingCamera = new WeakSet<Room>();
   async function toggleCamera(force?: boolean): Promise<boolean> {
     const room = opts.getRoom();
     if (!room) {
-      toast('Join a call to enable your camera.');
+      toast('Камеру можно включить во время звонка.');
       return false;
     }
-    const next = typeof force === 'boolean' ? force : !room.localParticipant.isCameraEnabled;
+    const local = room.localParticipant;
+    if (pendingCamera.has(room)) return local.isCameraEnabled;
+    const next = force ?? !local.isCameraEnabled;
+    const current = () => opts.getRoom() === room;
+    pendingCamera.add(room);
     try {
-      await room.localParticipant.setCameraEnabled(
-        next,
-        next && selectedCameraId ? { deviceId: selectedCameraId } : undefined
-      );
-      const enabled = room.localParticipant.isCameraEnabled;
-      opts.onCameraChange?.(enabled);
-      return enabled;
+      const camera = [...local.videoTrackPublications.values()].find(pub => pub.source === 'camera');
+      if (camera?.track && !next) {
+        await local.unpublishTrack(camera.track, true);
+      } else if (next && !local.isCameraEnabled) {
+        const tracks = await local.createTracks({ video: selectedCameraId ? { deviceId: selectedCameraId } : true, audio: false });
+        await publishCapture(room, tracks, current);
+      }
+      if (!current()) return false;
+      opts.onCameraChange?.(local.isCameraEnabled);
+      return local.isCameraEnabled;
     } catch (err) {
+      if (!current()) return false;
       const e = err as Error;
       if (e.name === 'NotAllowedError') {
-        toast('Camera permission denied. Allow camera access in your browser or OS settings.');
+        toast('Разрешите доступ к камере в настройках сайта или устройства.');
       } else if (e.name === 'NotFoundError') {
-        toast('No camera device found.');
+        toast('Камера не найдена. Выберите другое устройство.');
       } else {
-        toast(e.message || 'Could not toggle camera.');
+        toast('Не удалось переключить камеру. ' + e.message);
       }
-      return room.localParticipant.isCameraEnabled;
+      return local.isCameraEnabled;
+    } finally {
+      pendingCamera.delete(room);
     }
   }
 
@@ -325,14 +334,14 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     const pop = document.createElement('div');
     pop.className = 'ce-pop';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', 'Camera Settings');
+    pop.setAttribute('aria-label', 'Настройки камеры');
     pop.innerHTML = `
       <div class="ce-pop-head">
-        <h4 class="ce-pop-title">${IC_CAM} Camera</h4>
-        <button type="button" class="ibtn sm" data-ce-close aria-label="Close">${IC_CLOSE}</button>
+        <h4 class="ce-pop-title">${IC_CAM} Камера</h4>
+        <button type="button" class="ibtn sm" data-ce-close aria-label="Закрыть">${IC_CLOSE}</button>
       </div>
       <div class="ce-pop-body">
-        <div class="ce-dev-list"><div class="ce-dev-empty">Loading cameras…</div></div>
+        <div class="ce-dev-list"><div class="ce-dev-empty">Ищем камеры…</div></div>
       </div>
     `;
     document.body.append(pop);
@@ -362,13 +371,13 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     if (camPop !== pop) return;
     const listEl = pop.querySelector<HTMLElement>('.ce-dev-list')!;
     if (!cams.length) {
-      listEl.innerHTML = `<div class="ce-dev-empty">No cameras detected.</div>`;
+      listEl.innerHTML = `<div class="ce-dev-empty">Камеры не найдены.</div>`;
     } else {
       const activeId = selectedCameraId || cams[0].deviceId;
       listEl.innerHTML = cams
         .map((c, idx) => {
           const isSel = c.deviceId === activeId;
-          const label = c.label || `Camera ${idx + 1}`;
+          const label = c.label || `Камера ${idx + 1}`;
           return `<button type="button" class="ce-dev-item${isSel ? ' active' : ''}" data-ce-cam="${esc(c.deviceId)}">
             <span class="ce-dev-name">${esc(label)}</span>
             <span class="ce-dev-check">${isSel ? IC_CHECK : ''}</span>
@@ -378,8 +387,9 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
       listEl.querySelectorAll<HTMLButtonElement>('[data-ce-cam]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const id = btn.dataset.ceCam || '';
-          await setCameraDevice(id);
-          closeCameraMenu();
+          btn.disabled = true;
+          try { await setCameraDevice(id); closeCameraMenu(); }
+          catch { btn.disabled = false; toast('Не удалось переключить камеру.'); }
         });
       });
     }
@@ -404,33 +414,51 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
       return;
     }
     const pill = ensurePttPill();
-    pill.innerHTML = `<span class="ce-ptt-dot"></span><span>Push-to-Talk Active</span><kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd>`;
+    pill.innerHTML = `<span class="ce-ptt-dot"></span><span>Микрофон включён</span><kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd>`;
     pill.classList.add('active');
   }
 
   function canTransmitMic(): boolean {
-    if (opts.isDeafened?.() || opts.isServerMuted?.()) return false;
-    return true;
+    return !opts.isMuted?.() && !opts.isDeafened?.() && !opts.isServerMuted?.();
   }
 
-  async function applyMicState(enabled: boolean) {
+  // Permission prompts and device changes are asynchronous. Re-evaluate the most
+  // recent intent after each operation, including a key-up during microphone startup.
+  const micUpdates = new WeakMap<Room, Promise<void>>();
+  function syncMicForMode(): Promise<void> {
     const room = opts.getRoom();
-    if (!room) return;
-    const target = enabled && canTransmitMic();
-    if (room.localParticipant.isMicrophoneEnabled === target) return;
-    try {
-      await room.localParticipant.setMicrophoneEnabled(target);
-    } catch {
-      // ignore transient room disconnect errors
-    }
-  }
-
-  async function syncMicForMode(): Promise<void> {
-    if (voiceMode === 'ptt') {
-      await applyMicState(pttHeld);
-    } else {
-      await applyMicState(!opts.isMuted?.());
-    }
+    if (!room) return Promise.resolve();
+    const wanted = () => canTransmitMic() && (voiceMode !== 'ptt' || pttHeld);
+    const update = async () => {
+      if (opts.getRoom() !== room) return;
+      const local = room.localParticipant;
+      try {
+        const enable = wanted();
+        if (local.isMicrophoneEnabled === enable) return;
+        const setMic = async (fallback = false) => {
+          if (!enable || [...local.audioTrackPublications.values()].some(pub => pub.source === 'microphone' && pub.track)) {
+            await local.setMicrophoneEnabled(enable);
+            return;
+          }
+          const tracks = await local.createTracks({ audio: fallback ? { deviceId: 'default' } : true, video: false });
+          await publishCapture(room, tracks, () => opts.getRoom() === room && wanted());
+        };
+        try { await setMic(); }
+        catch (e) {
+          if (!enable || !['NotFoundError', 'OverconstrainedError'].includes((e as Error).name)
+            || opts.getRoom() !== room || !wanted() || !opts.onMissingMic?.()) throw e;
+          await setMic(true);
+        }
+        if (local.isMicrophoneEnabled && (opts.getRoom() !== room || !wanted())) {
+          await local.setMicrophoneEnabled(false);
+        }
+      } catch (error) {
+        if (opts.getRoom() === room) opts.onMicFailure?.(error as Error);
+      }
+    };
+    const job = (micUpdates.get(room) ?? Promise.resolve()).then(update);
+    micUpdates.set(room, job);
+    return job;
   }
 
   function getVoiceMode(): VoiceMode {
@@ -472,7 +500,7 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     pttHeld = true;
     updatePttPill();
     opts.onPttChange?.(true);
-    void applyMicState(true);
+    void syncMicForMode();
   }
 
   function releasePtt(immediate = false) {
@@ -482,16 +510,16 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
       pttHeld = false;
       updatePttPill();
       opts.onPttChange?.(false);
-      if (voiceMode === 'ptt') void applyMicState(false);
+      if (voiceMode === 'ptt') void syncMicForMode();
     };
     if (immediate) finish();
     else pttReleaseTimer = window.setTimeout(finish, PTT_RELEASE_GRACE_MS);
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (recordingKeybind || voiceMode !== 'ptt') return;
-    if (e.code !== pttKey) return;
-    if (isEditableTarget(e.target)) return;
+    if (recordingKeybind || voiceMode !== 'ptt' || e.isComposing) return;
+    if (e.code !== pttKey || isEditableTarget(e.target)) return;
+    if ((e.ctrlKey || e.metaKey || e.altKey) && !/^(Control|Alt|Meta)/.test(e.code)) return;
     if (!opts.getRoom()) return;
     if (e.code === 'Space') e.preventDefault();
     if (!e.repeat) engagePtt();
@@ -512,14 +540,15 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
   window.addEventListener('blur', onWindowBlur);
 
   function startKeybindRecorder(buttonEl: HTMLElement, onRecorded?: (code: string) => void): () => void {
+    releasePtt(true);
     recordingKeybind = true;
     buttonEl.classList.add('recording');
-    buttonEl.textContent = 'Press any key…';
+    buttonEl.textContent = 'Нажмите клавишу…';
 
     const stop = () => {
       recordingKeybind = false;
       buttonEl.classList.remove('recording');
-      buttonEl.innerHTML = `<kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd><span>Change</span>`;
+      buttonEl.innerHTML = `<kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd><span>Изменить</span>`;
       window.removeEventListener('keydown', capture, true);
       window.removeEventListener('pointerdown', cancelOnOutside, true);
     };
@@ -541,7 +570,7 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     };
 
     window.addEventListener('keydown', capture, true);
-    window.setTimeout(() => window.addEventListener('pointerdown', cancelOnOutside, true), 0);
+    window.addEventListener('pointerdown', cancelOnOutside, true);
     return stop;
   }
 
@@ -549,21 +578,21 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     const draw = () => {
       container.innerHTML = `
         <div class="ce-ptt-card">
-          <div class="ce-mode-group" role="radiogroup" aria-label="Voice input mode">
-            <button type="button" class="ce-mode-btn${voiceMode === 'vad' ? ' active' : ''}" data-ce-mode="vad">Voice Activity</button>
-            <button type="button" class="ce-mode-btn${voiceMode === 'ptt' ? ' active' : ''}" data-ce-mode="ptt">Push-to-Talk</button>
+          <div class="ce-mode-group" role="radiogroup" aria-label="Режим микрофона">
+            <button type="button" class="ce-mode-btn${voiceMode === 'vad' ? ' active' : ''}" data-ce-mode="vad">По голосу</button>
+            <button type="button" class="ce-mode-btn${voiceMode === 'ptt' ? ' active' : ''}" data-ce-mode="ptt">По нажатию</button>
           </div>
           <div class="ce-bind-row"${voiceMode === 'ptt' ? '' : ' hidden'}>
-            <span class="ce-bind-label">PTT Shortcut</span>
+            <span class="ce-bind-label">Клавиша разговора</span>
             <button type="button" class="ce-bind-btn" data-ce-record>
-              <kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd><span>Change</span>
+              <kbd class="ce-kbd">${esc(formatKeyCode(pttKey))}</kbd><span>Изменить</span>
             </button>
           </div>
           <div class="ce-ptt-hint">
             ${
               voiceMode === 'ptt'
-                ? `Hold <b>${esc(formatKeyCode(pttKey))}</b> to speak (ignored while typing in text fields).`
-                : 'Your microphone transmits automatically whenever you speak.'
+                ? `Удерживайте <b>${esc(formatKeyCode(pttKey))}</b> или кнопку разговора в звонке. При наборе текста клавиша отключена.`
+                : 'Микрофон передаёт ваш голос без нажатия клавиши.'
             }
           </div>
         </div>
@@ -603,11 +632,11 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     const pop = document.createElement('div');
     pop.className = 'ce-pop';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', 'Voice Input Mode');
+    pop.setAttribute('aria-label', 'Режим микрофона');
     pop.innerHTML = `
       <div class="ce-pop-head">
-        <h4 class="ce-pop-title">${IC_MIC} Input Mode</h4>
-        <button type="button" class="ibtn sm" data-ce-close aria-label="Close">${IC_CLOSE}</button>
+        <h4 class="ce-pop-title">${IC_MIC} Режим микрофона</h4>
+        <button type="button" class="ibtn sm" data-ce-close aria-label="Закрыть">${IC_CLOSE}</button>
       </div>
       <div class="ce-pop-body" data-ce-ptt-host></div>
     `;
@@ -710,7 +739,7 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
       room.localParticipant.isCameraEnabled ||
       room.localParticipant.isScreenShareEnabled ||
       Array.from(room.remoteParticipants.values()).some((p) =>
-        Array.from(p.trackPublications.values()).some((pub) => pub.kind === Track.Kind.Video && pub.isSubscribed)
+        Array.from(p.trackPublications.values()).some((pub) => pub.kind === 'video' && pub.isSubscribed)
       );
 
     return {
@@ -768,14 +797,14 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     const pop = document.createElement('div');
     pop.className = 'ce-pop ce-stats-pop';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', 'Voice Connection Stats');
+    pop.setAttribute('aria-label', 'Статистика звонка');
     pop.innerHTML = `
       <div class="ce-pop-head">
-        <h4 class="ce-pop-title">Voice Connection</h4>
-        <button type="button" class="ibtn sm" data-ce-close aria-label="Close">${IC_CLOSE}</button>
+        <h4 class="ce-pop-title">Качество соединения</h4>
+        <button type="button" class="ibtn sm" data-ce-close aria-label="Закрыть">${IC_CLOSE}</button>
       </div>
       <div class="ce-pop-body" data-ce-stats-body>
-        <div class="ce-dev-empty">Collecting WebRTC stats…</div>
+        <div class="ce-dev-empty">Собираем статистику…</div>
       </div>
     `;
     document.body.append(pop);
@@ -807,7 +836,7 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
       if (!body) return;
       const r = getActiveRoom();
       if (!r) {
-        body.innerHTML = `<div class="ce-dev-empty">Not connected to a voice room.</div>`;
+        body.innerHTML = `<div class="ce-dev-empty">Нет активного звонка.</div>`;
         return;
       }
 
@@ -820,19 +849,19 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
 
       const qualityLabel =
         st.signal === 'good'
-          ? 'Voice Connected'
+          ? 'Хорошая связь'
           : st.signal === 'fair'
-            ? 'Fair Connection'
+            ? 'Средняя связь'
             : st.signal === 'poor'
-              ? 'Poor Connection'
-              : 'Connected';
+              ? 'Слабая связь'
+              : 'Подключено';
 
       const codecText = [st.audioCodec, st.videoCodec].filter(Boolean).join(' / ') || '—';
       const bitrateText =
         st.audioBitrateKbps != null
           ? st.videoBitrateKbps != null
-            ? `${st.audioBitrateKbps} / ${st.videoBitrateKbps} kbps`
-            : `${st.audioBitrateKbps} kbps`
+            ? `${st.audioBitrateKbps} / ${st.videoBitrateKbps} кбит/с`
+            : `${st.audioBitrateKbps} кбит/с`
           : '—';
 
       body.innerHTML = `
@@ -841,32 +870,32 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
             ${renderSignalBars(st.signal)}
             <span>${esc(qualityLabel)}</span>
           </div>
-          <span class="ce-stats-ping-big">${st.rttMs != null ? `${st.rttMs} ms` : '—'}</span>
+          <span class="ce-stats-ping-big">${st.rttMs != null ? `${st.rttMs} мс` : '—'}</span>
         </div>
 
         <div class="ce-stats-grid">
           <div class="ce-stat-tile">
-            <span class="ce-stat-k">Ping (RTT)</span>
-            <span class="ce-stat-v">${st.rttMs != null ? `${st.rttMs} ms` : '—'}</span>
+            <span class="ce-stat-k">Задержка</span>
+            <span class="ce-stat-v">${st.rttMs != null ? `${st.rttMs} мс` : '—'}</span>
           </div>
           <div class="ce-stat-tile">
-            <span class="ce-stat-k">Packet Loss</span>
+            <span class="ce-stat-k">Потери пакетов</span>
             <span class="ce-stat-v">${st.packetLossPct != null ? `${st.packetLossPct}%` : '—'}</span>
           </div>
           <div class="ce-stat-tile">
-            <span class="ce-stat-k">Bitrate (A/V)</span>
+            <span class="ce-stat-k">Битрейт</span>
             <span class="ce-stat-v">${esc(bitrateText)}</span>
           </div>
           <div class="ce-stat-tile">
-            <span class="ce-stat-k">Codec</span>
+            <span class="ce-stat-k">Кодек</span>
             <span class="ce-stat-v">${esc(codecText)}</span>
           </div>
         </div>
 
         <div class="ce-spark-wrap">
           <div class="ce-spark-head">
-            <span>Latency History</span>
-            <span>${rttHistory.length ? `${Math.min(...rttHistory)}–${Math.max(...rttHistory)} ms` : 'Sampling…'}</span>
+            <span>Задержка</span>
+            <span>${rttHistory.length ? `${Math.min(...rttHistory)}–${Math.max(...rttHistory)} мс` : 'Измеряем…'}</span>
           </div>
           ${renderSparkline(rttHistory)}
         </div>
@@ -904,6 +933,8 @@ export function initCallExtras(opts: CallExtrasOpts): CallExtrasApi {
     setPttKey,
     formatKeyCode,
     isPttActive,
+    engagePtt,
+    releasePtt,
     startKeybindRecorder,
     renderPttSettings,
     openPttPopover,

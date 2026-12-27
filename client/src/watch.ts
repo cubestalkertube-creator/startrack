@@ -478,7 +478,7 @@ export function createSession(O: Opts) {
       <div class="yt-bar">
         <span class="yt-logo">${ic('music', 22)}</span>
         <div class="yt-now"></div>
-        <form class="yt-form"><input aria-label="Ссылка на видео или музыку" placeholder="Ссылка: YouTube, Spotify или mp3" spellcheck="false">
+        <form class="yt-form"><input aria-label="Ссылка на видео или музыку" placeholder="Ссылка на видео или музыку" enterkeyhint="go" spellcheck="false">
           <button class="btn sm" data-y="go"></button></form>
         <button class="ibtn" data-y="pp" title="Пауза / играть у всех" aria-label="Пауза или воспроизведение для всех">${ic('play', 20)}</button>
         <button class="ibtn w-own" data-y="next" title="Следующее из очереди">${ic('skip', 20)}</button>
@@ -495,8 +495,8 @@ export function createSession(O: Opts) {
         <div class="w-p w-p-au"><div class="au-cover">${ic('music', 64)}<b></b><span></span>
           <div class="au-prog" data-y="seek"><i></i></div></div><audio preload="auto"></audio></div>
         <div class="w-shield" hidden></div>
-        <div class="yt-empty">${ic('music', 56)}<b>Смотрим и слушаем вместе</b>
-          <span>Вставьте сверху ссылку на видео YouTube, трек Spotify или mp3 — его увидят и услышат все${O.place === 'call' ? ' в звонке' : ', кто слушает в этой беседе'}. Управляет тот, кто включил, остальные добавляют в очередь.</span>
+        <div class="yt-empty">${ic('music', 36)}<b>Совместный просмотр</b>
+          <span>Добавьте ссылку на YouTube, Spotify или MP3. Участники могут дополнять очередь.</span>
           ${O.login ? `<span class="w-login">Чтобы Spotify играл треки целиком, а не 30 секунд, войдите в свой аккаунт:
             <button type="button" class="linkbtn" data-y="login" data-s="spotify">Войти в Spotify</button> ·
             <button type="button" class="linkbtn" data-y="login" data-s="youtube">Войти в YouTube</button></span>` : ''}</div>
@@ -595,6 +595,7 @@ export function createSession(O: Opts) {
     const close = tile.querySelector<HTMLElement>('[data-y="close"]')!;
     close.hidden = !own && !O.leave;
     close.title = own ? 'Закрыть у всех' : 'Выйти — перестать слушать';
+    close.setAttribute('aria-label', close.title);
     close.innerHTML = ic(own ? 'close' : 'leave', 20);
     tile.querySelector('.yt-qbtn i')!.textContent = st.queue.length ? String(st.queue.length) : '';
     const cover = tile.querySelector('.au-cover');

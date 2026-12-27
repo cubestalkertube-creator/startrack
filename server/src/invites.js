@@ -136,9 +136,9 @@ export function initInvites({
   };
 
   function validateActive(inv) {
-    if (!inv) throw [404, 'Invite not found'];
-    if (inv.expires_at != null && Date.now() >= inv.expires_at) throw [410, 'Invite expired'];
-    if (inv.max_uses > 0 && inv.uses >= inv.max_uses) throw [410, 'Invite has reached max uses'];
+    if (!inv) throw [404, 'Приглашение не найдено'];
+    if (inv.expires_at != null && Date.now() >= inv.expires_at) throw [410, 'Срок действия приглашения истёк'];
+    if (inv.max_uses > 0 && inv.uses >= inv.max_uses) throw [410, 'Лимит использований приглашения исчерпан'];
   }
 
   function isActive(inv) {
@@ -152,35 +152,35 @@ export function initInvites({
       const serverId = b?.serverId ? String(b.serverId) : null;
       const groupId = b?.groupId !== undefined && b?.groupId !== null && b?.groupId !== '' ? Number(b.groupId) : null;
       if ((serverId && groupId != null) || (!serverId && groupId == null)) {
-        throw [400, 'Specify either serverId or groupId'];
+        throw [400, 'Выберите один сервер или группу'];
       }
 
       if (serverId) {
-        if (!servers?.isMember(serverId, me.id)) throw [404, 'Server not found'];
+        if (!servers?.isMember(serverId, me.id)) throw [404, 'Сервер не найден'];
         if (roles && !roles.can(serverId, me.id, PERMS.CREATE_INVITE)) {
-          throw [403, 'Missing CREATE_INVITE permission'];
+          throw [403, 'Нет прав на создание приглашений'];
         }
         if (q.countByServer.get(serverId).n >= MAX_INVITES_PER_TARGET) {
-          throw [400, `Maximum ${MAX_INVITES_PER_TARGET} invites per server`];
+          throw [400, `На сервере может быть не больше ${MAX_INVITES_PER_TARGET} приглашений`];
         }
       } else {
-        if (!Number.isSafeInteger(groupId) || groupId <= 0) throw [400, 'Invalid groupId'];
-        if (!resolveGroup(groupId) || !resolveIsGroupMember(groupId, me.id)) throw [404, 'Group not found'];
+        if (!Number.isSafeInteger(groupId) || groupId <= 0) throw [400, 'Выберите группу'];
+        if (!resolveGroup(groupId) || !resolveIsGroupMember(groupId, me.id)) throw [404, 'Группа не найдена'];
         if (q.countByGroup.get(groupId).n >= MAX_INVITES_PER_TARGET) {
-          throw [400, `Maximum ${MAX_INVITES_PER_TARGET} invites per group`];
+          throw [400, `В группе может быть не больше ${MAX_INVITES_PER_TARGET} приглашений`];
         }
       }
 
       let maxUses = 0;
       if (b?.maxUses !== undefined && b?.maxUses !== null && b?.maxUses !== '') {
         maxUses = Number(b.maxUses);
-        if (!Number.isInteger(maxUses) || maxUses < 0) throw [400, 'maxUses must be a non-negative integer'];
+        if (!Number.isInteger(maxUses) || maxUses < 0) throw [400, 'Укажите целое число использований'];
       }
 
       let expiresAt = null;
       if (b?.expiresInSec !== undefined && b?.expiresInSec !== null && b?.expiresInSec !== '') {
         const sec = Number(b.expiresInSec);
-        if (!Number.isFinite(sec) || sec < 0) throw [400, 'expiresInSec must be a non-negative number'];
+        if (!Number.isFinite(sec) || sec < 0) throw [400, 'Срок действия должен быть неотрицательным числом'];
         if (sec > 0) expiresAt = Date.now() + Math.floor(sec * 1000);
       }
 
@@ -202,20 +202,20 @@ export function initInvites({
       const groupParam = url?.searchParams?.get('groupId');
       const groupId = groupParam ? Number(groupParam) : null;
       if ((serverId && groupId != null) || (!serverId && groupId == null)) {
-        throw [400, 'Specify either serverId or groupId'];
+        throw [400, 'Выберите один сервер или группу'];
       }
 
       if (serverId) {
-        if (!servers?.isMember(serverId, me.id)) throw [404, 'Server not found'];
+        if (!servers?.isMember(serverId, me.id)) throw [404, 'Сервер не найден'];
         if (roles && !roles.can(serverId, me.id, PERMS.CREATE_INVITE) && !roles.can(serverId, me.id, PERMS.MANAGE_SERVER)) {
-          throw [403, 'Missing permission to view invites'];
+          throw [403, 'Нет прав на просмотр приглашений'];
         }
         const invites = q.listByServer.all(serverId).filter(isActive).map(inviteOut);
         return { invites };
       }
 
-      if (!Number.isSafeInteger(groupId) || groupId <= 0) throw [400, 'Invalid groupId'];
-      if (!resolveGroup(groupId) || !resolveIsGroupMember(groupId, me.id)) throw [404, 'Group not found'];
+      if (!Number.isSafeInteger(groupId) || groupId <= 0) throw [400, 'Выберите группу'];
+      if (!resolveGroup(groupId) || !resolveIsGroupMember(groupId, me.id)) throw [404, 'Группа не найдена'];
       const invites = q.listByGroup.all(groupId).filter(isActive).map(inviteOut);
       return { invites };
     },
@@ -225,7 +225,7 @@ export function initInvites({
       validateActive(inv);
       if (inv.server_id) {
         const srv = servers?.getServerView(inv.server_id);
-        if (!srv) throw [404, 'Server not found'];
+        if (!srv) throw [404, 'Сервер не найден'];
         return {
           invite: inviteOut(inv),
           server: {
@@ -239,7 +239,7 @@ export function initInvites({
         };
       }
       const g = resolveGroup(inv.group_id);
-      if (!g) throw [404, 'Group not found'];
+      if (!g) throw [404, 'Группа не найдена'];
       return {
         invite: inviteOut(inv),
         group: {
@@ -261,12 +261,12 @@ export function initInvites({
       }
 
       const g = resolveGroup(inv.group_id);
-      if (!g) throw [404, 'Group not found'];
+      if (!g) throw [404, 'Группа не найдена'];
       if (resolveIsGroupMember(g.id, me.id)) {
         return { ok: true, group: resolveGroupView(g.id) };
       }
       if (resolveGroupMemberCount(g.id) >= maxGroup) {
-        throw [400, `Group is full (max ${maxGroup} members)`];
+        throw [400, `В группе уже ${maxGroup} участников`];
       }
       if (addGroupMember) {
         addGroupMember(g.id, me.id);
@@ -281,18 +281,18 @@ export function initInvites({
 
     'DELETE /api/invites/:code': async (me, _b, _url, params) => {
       const inv = q.getByCode.get(params.code);
-      if (!inv) throw [404, 'Invite not found'];
+      if (!inv) throw [404, 'Приглашение не найдено'];
       if (inv.server_id) {
-        if (!servers?.isMember(inv.server_id, me.id)) throw [404, 'Invite not found'];
+        if (!servers?.isMember(inv.server_id, me.id)) throw [404, 'Приглашение не найдено'];
         const canManage = roles ? roles.can(inv.server_id, me.id, PERMS.MANAGE_SERVER) : false;
-        if (inv.creator !== me.id && !canManage) throw [403, 'Cannot revoke this invite'];
+        if (inv.creator !== me.id && !canManage) throw [403, 'Нет прав на отзыв приглашения'];
         q.deleteByCode.run(inv.code);
         if (servers?.recordAudit) servers.recordAudit(inv.server_id, me.id, 'invite_delete', inv.code, null);
         return { ok: true };
       }
       const g = resolveGroup(inv.group_id);
-      if (!g || !resolveIsGroupMember(g.id, me.id)) throw [404, 'Invite not found'];
-      if (inv.creator !== me.id && g.owner !== me.id) throw [403, 'Cannot revoke this invite'];
+      if (!g || !resolveIsGroupMember(g.id, me.id)) throw [404, 'Приглашение не найдено'];
+      if (inv.creator !== me.id && g.owner !== me.id) throw [403, 'Нет прав на отзыв приглашения'];
       q.deleteByCode.run(inv.code);
       return { ok: true };
     },

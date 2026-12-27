@@ -1,4 +1,6 @@
 import './servers.css';
+import { ic as iconSvg } from './icons';
+import { avColor, ST_NAME } from './avatars';
 
 /* ==========================================================================
    Types & Permissions
@@ -132,17 +134,17 @@ export type SettingsTab = 'overview' | 'roles' | 'members' | 'bans' | 'audit';
 
 export interface ServersOpts {
   server: () => string;
-  token: () => string;
+  request: (path: string, method: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: unknown) => Promise<any>;
   me: () => ServerUser | null;
   toast: (text: string) => void;
+  compact?: () => boolean;
   onOpenHome?: () => void;
   onOpenServer?: (server: Server) => void;
-  onSelectChannel?: (server: Server, channel: ServerChannel) => void;
+  onSelectChannel?: (server: Server, channel: ServerChannel) => void | Promise<void>;
   onJoinVoiceChannel?: (server: Server, channel: ServerChannel, roomName: string) => void;
   onLeaveVoiceChannel?: (channelId: string) => void;
   onOpenUserProfile?: (userId: number, anchorEl: HTMLElement) => void;
   onChannelMessage?: (channelId: string, message: unknown) => void;
-  onUnauthorized?: () => void;
   onStateChange?: () => void;
   activeVoiceChannelId?: () => string | null;
   speakingUserIds?: () => Set<number>;
@@ -153,6 +155,7 @@ export interface ServersOpts {
 export interface ServersController {
   loadServers(): Promise<Server[]>;
   loadMembers(serverId: string): Promise<ServerMember[]>;
+  updateMember(user: Partial<ServerUser> & { id: number }): void;
   reset(): void;
   getServers(): Server[];
   getServer(id: string): Server | undefined;
@@ -165,6 +168,7 @@ export interface ServersController {
   selectServer(serverId: string, channelId?: string): Promise<void>;
   selectChannel(channelId: string): void;
   markChannelRead(channelId: string): void;
+  setUnread(channelId: string, count: number): void;
   getChannelUnread(channelId: string): number;
   getServerUnread(serverId: string): number;
   can(serverId: string, perm: PermKey | number): boolean;
@@ -186,19 +190,33 @@ export interface ServersController {
    ========================================================================== */
 
 const PERM_DEFS: Array<{ key: PermKey; label: string; desc: string }> = [
-  { key: 'ADMIN', label: 'Администратор (ADMIN)', desc: 'Полный доступ ко всем настройкам и обход ограничений каналов.' },
-  { key: 'MANAGE_SERVER', label: 'Управление сервером (MANAGE_SERVER)', desc: 'Изменение названия, описания, иконки и баннера сервера.' },
-  { key: 'MANAGE_CHANNELS', label: 'Управление каналами (MANAGE_CHANNELS)', desc: 'Создание, редактирование и удаление каналов и категорий.' },
-  { key: 'MANAGE_ROLES', label: 'Управление ролями (MANAGE_ROLES)', desc: 'Создание, редактирование, удаление и назначение ролей.' },
-  { key: 'MANAGE_MESSAGES', label: 'Управление сообщениями (MANAGE_MESSAGES)', desc: 'Удаление чужих сообщений и модерация чата.' },
-  { key: 'KICK_MEMBERS', label: 'Выгонять участников (KICK_MEMBERS)', desc: 'Исключение участников с сервера.' },
-  { key: 'BAN_MEMBERS', label: 'Банить участников (BAN_MEMBERS)', desc: 'Блокировка и разблокировка пользователей на сервере.' },
-  { key: 'CREATE_INVITE', label: 'Создавать приглашения (CREATE_INVITE)', desc: 'Генерация ссылок-приглашений на сервер.' },
-  { key: 'PIN_MESSAGES', label: 'Закреплять сообщения (PIN_MESSAGES)', desc: 'Закрепление и открепление сообщений в текстовых каналах.' },
-  { key: 'SEND_MESSAGES', label: 'Отправлять сообщения (SEND_MESSAGES)', desc: 'Отправка сообщений в текстовых каналах.' },
-  { key: 'MANAGE_THREADS', label: 'Управление ветками (MANAGE_THREADS)', desc: 'Архивация, закрытие и редактирование веток.' },
-  { key: 'MUTE_MEMBERS', label: 'Заглушать участников (MUTE_MEMBERS)', desc: 'Отключение микрофона участникам в голосовых каналах.' },
+  { key: 'ADMIN', label: 'Администратор', desc: 'Полный доступ ко всем настройкам и обход ограничений каналов.' },
+  { key: 'MANAGE_SERVER', label: 'Управление сервером', desc: 'Изменение названия, описания, иконки и баннера сервера.' },
+  { key: 'MANAGE_CHANNELS', label: 'Управление каналами', desc: 'Создание, редактирование и удаление каналов и категорий.' },
+  { key: 'MANAGE_ROLES', label: 'Управление ролями', desc: 'Создание, редактирование, удаление и назначение ролей.' },
+  { key: 'MANAGE_MESSAGES', label: 'Управление сообщениями', desc: 'Удаление чужих сообщений и модерация чата.' },
+  { key: 'KICK_MEMBERS', label: 'Выгонять участников', desc: 'Исключение участников с сервера.' },
+  { key: 'BAN_MEMBERS', label: 'Банить участников', desc: 'Блокировка и разблокировка пользователей на сервере.' },
+  { key: 'CREATE_INVITE', label: 'Создавать приглашения', desc: 'Генерация ссылок-приглашений на сервер.' },
+  { key: 'PIN_MESSAGES', label: 'Закреплять сообщения', desc: 'Закрепление и открепление сообщений в текстовых каналах.' },
+  { key: 'SEND_MESSAGES', label: 'Отправлять сообщения', desc: 'Отправка сообщений в текстовых каналах.' },
+  { key: 'MANAGE_THREADS', label: 'Управление ветками', desc: 'Архивация, закрытие и редактирование веток.' },
+  { key: 'MUTE_MEMBERS', label: 'Заглушать участников', desc: 'Отключение микрофона участникам в голосовых каналах.' },
 ];
+
+const settingsSections: [SettingsTab, string][] = [
+  ['overview', 'Обзор'], ['roles', 'Роли'], ['members', 'Участники'],
+  ['bans', 'Блокировки'], ['audit', 'Журнал действий'],
+];
+const auditLabels: Record<string, string> = {
+  server_update: 'Изменены настройки сервера', member_kick: 'Участник исключён',
+  member_ban: 'Участник заблокирован', member_unban: 'Блокировка снята',
+  member_roles_update: 'Изменены роли участника', role_create: 'Создана роль',
+  role_delete: 'Удалена роль', role_update: 'Изменена роль',
+  category_create: 'Создана категория', category_delete: 'Удалена категория', category_update: 'Изменена категория',
+  channel_create: 'Создан канал', channel_delete: 'Удалён канал', channel_update: 'Изменён канал',
+  invite_create: 'Создано приглашение', invite_delete: 'Приглашение отозвано',
+};
 
 const ROLE_SWATCHES = [
   '#99aab5', '#1abc9c', '#2ecc71', '#3498db', '#9b59b6',
@@ -218,31 +236,6 @@ const SLOWMODE_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 600, label: '10 минут' },
 ];
 
-const AV_COLORS = ['#5865f2', '#3ba55c', '#faa61a', '#ed4245', '#eb459e', '#00a8fc', '#9b59b6', '#757e8a'];
-
-const SVG_PATHS = {
-  plus: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
-  hash: 'M5.88 21L7.04 16H3.5l.46-2h3.54l1.14-5H5.1l.46-2h3.54L10.26 2h2.04l-1.16 5h4.34l1.16-5h2.04l-1.16 5H21l-.46 2h-3.48l-1.14 5h3.54l-.46 2h-3.54L14.3 21h-2.04l1.16-5H9.08l-1.16 5H5.88zm3.66-7h4.34l1.14-5h-4.34l-1.14 5z',
-  volume: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
-  chevDown: 'M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z',
-  gear: 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z',
-  close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
-  invite: 'M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
-  leave: 'M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z',
-  folder: 'M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
-  crown: 'M5 16L3 5l5.5 5L12 4l3.5 6L21 5l-2 11H5zm14 3c0 .6-.4 1-1 1H6c-.6 0-1-.4-1-1v-1h14v1z',
-  clock: 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z',
-  micOff: 'M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z',
-  more: 'M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z',
-  copy: 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z',
-  trash: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
-  shield: 'M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z',
-};
-
-function iconSvg(name: keyof typeof SVG_PATHS, size = 16): string {
-  return `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${SVG_PATHS[name]}"/></svg>`;
-}
-
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
@@ -254,16 +247,12 @@ function monogram(name: string): string {
   return ([...words[0]][0] + [...words[1]][0]).toUpperCase();
 }
 
-function avColor(id: number): string {
-  return AV_COLORS[(Number.isFinite(id) ? Math.abs(id) : 0) % AV_COLORS.length];
-}
-
 function memberIdOf(m: ServerMember): number {
   return typeof m.id === 'number' ? m.id : (m.userId ?? 0);
 }
 
 function displayNameOf(u: ServerUser): string {
-  return u.display || u.username || `User #${u.id}`;
+  return u.display || u.username || `Участник ${u.id}`;
 }
 
 function formatSlowmode(sec: number): string {
@@ -298,7 +287,7 @@ function resizeImageToDataUrl(file: File, maxW: number, maxH: number): Promise<s
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error('Canvas unavailable');
+        if (!ctx) throw new Error('Редактор изображений недоступен');
         ctx.drawImage(img, 0, 0, w, h);
         const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
         resolve(canvas.toDataURL(mime, 0.86));
@@ -327,16 +316,18 @@ export function initServers(opts: ServersOpts): ServersController {
   let activeServerId: string | null = null;
   let activeChannelId: string | null = null;
   const channelUnread = new Map<string, number>();
+  const loadingMembers = new Map<string, Map<number, Partial<ServerUser>>>();
   const collapsedCats = new Set<string>(loadCollapsedCats());
 
   let railContainer: HTMLElement | null = null;
   let sidebarContainer: HTMLElement | null = null;
   let memberContainer: HTMLElement | null = null;
+  let memberFrame = 0;
   let headerContainer: HTMLElement | null = null;
   let dropdownOpen = false;
   let activeModalEl: HTMLElement | null = null;
   let activeCtxEl: HTMLElement | null = null;
-  let globalEscBound = false;
+  let sidebarEvents: AbortController | undefined;
 
   function loadCollapsedCats(): string[] {
     try {
@@ -356,6 +347,7 @@ export function initServers(opts: ServersOpts): ServersController {
 
   function resolveImage(src?: string | null): string {
     if (!src) return '';
+    if (src.startsWith('/api/server-images/')) return opts.server() + src;
     if (src.startsWith('data:') || src.startsWith('blob:') || /^https?:\/\//i.test(src)) return src;
     if (opts.avatarUrl) return opts.avatarUrl(src);
     if (src.startsWith('/')) return opts.server() + src;
@@ -363,22 +355,7 @@ export function initServers(opts: ServersOpts): ServersController {
   }
 
   async function req<T = any>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
-    const headers: Record<string, string> = {
-      Authorization: 'Bearer ' + opts.token(),
-    };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const r = await fetch(opts.server() + path, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15000),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (r.status === 401) opts.onUnauthorized?.();
-    if (!r.ok) {
-      throw new Error((data && typeof data.error === 'string' && data.error) || `HTTP ${r.status}`);
-    }
-    return data as T;
+    return opts.request(path, method, body) as Promise<T>;
   }
 
   function normalizeServer(raw: any): Server {
@@ -500,8 +477,16 @@ export function initServers(opts: ServersOpts): ServersController {
   }
 
   function bindGlobalKeys(): void {
-    if (globalEscBound) return;
-    globalEscBound = true;
+    if (sidebarEvents) return;
+    sidebarEvents = new AbortController();
+    const { signal } = sidebarEvents;
+    document.addEventListener('pointerdown', e => {
+      if (dropdownOpen && sidebarContainer && !sidebarContainer.contains(e.target as Node)) {
+        dropdownOpen = false;
+        renderSidebar(sidebarContainer);
+      }
+      if (activeCtxEl && !activeCtxEl.contains(e.target as Node)) closeContextMenu();
+    }, { signal });
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (activeCtxEl) {
@@ -515,9 +500,10 @@ export function initServers(opts: ServersOpts): ServersController {
         if (dropdownOpen) {
           dropdownOpen = false;
           if (sidebarContainer) renderSidebar(sidebarContainer);
+          sidebarContainer?.querySelector<HTMLElement>('[data-srv-hdr]')?.focus({ preventScroll: true });
         }
       }
-    });
+    }, { signal });
   }
 
   function closeContextMenu(): void {
@@ -545,10 +531,9 @@ export function initServers(opts: ServersOpts): ServersController {
         if (!s.members && prev?.members) s.members = prev.members;
       }
       servers = next;
-      if (activeServerId && !getServer(activeServerId)) {
-        activeServerId = null;
-        activeChannelId = null;
-      }
+      if (activeServerId && !getServer(activeServerId)) selectHome();
+      else if (activeServerId && activeChannelId && !getActiveChannel()) void selectServer(activeServerId);
+      else if (activeServerId) void loadMembers(activeServerId);
       refreshAllViews();
       return servers;
     } catch (err) {
@@ -557,12 +542,50 @@ export function initServers(opts: ServersOpts): ServersController {
     }
   }
 
+  function updateMember(user: Partial<ServerUser> & { id: number }): void {
+    // Apply live changes after any older member snapshot still in flight.
+    for (const updates of loadingMembers.values()) {
+      updates.set(user.id, { ...updates.get(user.id), ...user });
+    }
+    const changed = (prev: ServerUser, fields: (keyof ServerUser)[]) =>
+      fields.some(key => user[key] !== undefined && prev[key] !== user[key]);
+    let repaint = false;
+    let refreshVoice = false;
+    for (const s of servers) {
+      const member = s.members?.find(m => memberIdOf(m) === user.id);
+      if (member) {
+        if (s.id === activeServerId && changed(member, ['status', 'online', 'display', 'username', 'avatar', 'custom', 'game'])) {
+          repaint = true;
+        }
+        Object.assign(member, user);
+      }
+      const speaker = s.voiceStates?.find(v => v.userId === user.id)?.user;
+      if (speaker) {
+        if (s.id === activeServerId && changed(speaker, ['display', 'username', 'avatar'])) refreshVoice = true;
+        Object.assign(speaker, user);
+      }
+    }
+    if (repaint && !memberFrame) {
+      memberFrame = requestAnimationFrame(() => {
+        memberFrame = 0;
+        if (memberContainer?.isConnected && !memberContainer.hidden && memberContainer.querySelector('.srv-members')) {
+          renderMemberList(memberContainer);
+        }
+      });
+    }
+    if (refreshVoice && sidebarContainer?.isConnected) renderSidebar(sidebarContainer);
+  }
+
   async function loadMembers(serverId: string): Promise<ServerMember[]> {
     const srv = getServer(serverId);
     if (!srv) return [];
+    const updates = new Map<number, Partial<ServerUser>>();
+    loadingMembers.set(serverId, updates);
     try {
       const res = await req<{ members: ServerMember[]; roles?: ServerRole[] }>('GET', `/api/servers/${encodeURIComponent(serverId)}/members`);
+      if (loadingMembers.get(serverId) !== updates || getServer(serverId) !== srv) return getServer(serverId)?.members || [];
       srv.members = res.members || [];
+      for (const m of srv.members) Object.assign(m, updates.get(memberIdOf(m)));
       srv.memberCount = srv.members.length;
       if (Array.isArray(res.roles)) {
         srv.roles = res.roles.map((r: any) => ({
@@ -579,19 +602,25 @@ export function initServers(opts: ServersOpts): ServersController {
       refreshAllViews();
       return srv.members;
     } catch (err) {
-      opts.toast(`Не удалось загрузить участников: ${(err as Error).message}`);
+      if (loadingMembers.get(serverId) === updates) opts.toast(`Не удалось загрузить участников: ${(err as Error).message}`);
       return srv.members || [];
+    } finally {
+      if (loadingMembers.get(serverId) === updates) loadingMembers.delete(serverId);
     }
   }
 
   function reset(): void {
+    sidebarEvents?.abort();
+    sidebarEvents = undefined;
     closeModal();
-    closeContextMenu();
     servers = [];
     activeServerId = null;
     activeChannelId = null;
     dropdownOpen = false;
     channelUnread.clear();
+    loadingMembers.clear();
+    cancelAnimationFrame(memberFrame);
+    memberFrame = 0;
   }
 
   function selectHome(): void {
@@ -611,23 +640,17 @@ export function initServers(opts: ServersOpts): ServersController {
     const textChannels = srv.channels
       .filter((c) => c.type === 'text')
       .sort((a, b) => a.position - b.position);
-    const chosen = (channelId ? srv.channels.find((c) => c.id === channelId) : null)
-      ?? textChannels[0]
-      ?? srv.channels[0]
-      ?? null;
+    const chosen = !channelId && opts.compact?.() ? null
+      : (channelId ? textChannels.find(c => c.id === channelId) : null) ?? textChannels[0] ?? null;
 
     activeChannelId = chosen ? chosen.id : null;
-    if (activeChannelId) channelUnread.delete(activeChannelId);
 
     refreshAllViews();
     opts.onOpenServer?.(srv);
-    if (chosen && chosen.type === 'text') {
-      opts.onSelectChannel?.(srv, chosen);
-    }
-
-    if (!srv.members) {
-      await loadMembers(srv.id);
-    }
+    await Promise.all([
+      chosen ? opts.onSelectChannel?.(srv, chosen) : undefined,
+      !srv.members ? loadMembers(srv.id) : undefined,
+    ]);
   }
 
   function selectChannel(channelId: string): void {
@@ -646,7 +669,6 @@ export function initServers(opts: ServersOpts): ServersController {
     }
 
     activeChannelId = ch.id;
-    channelUnread.delete(ch.id);
     refreshAllViews();
     opts.onSelectChannel?.(srv, ch);
   }
@@ -736,7 +758,7 @@ export function initServers(opts: ServersOpts): ServersController {
       const voiceListHtml = !isText && voiceUsers.length
         ? `<div class="srv-voice-users">${voiceUsers.map((vs) => {
             const member = vs.user || srv.members?.find((m) => memberIdOf(m) === vs.userId);
-            const name = member ? displayNameOf(member) : `User #${vs.userId}`;
+            const name = member ? displayNameOf(member) : `Участник ${vs.userId}`;
             const avUrl = member?.avatar ? resolveImage(member.avatar) : '';
             const isSpeaking = vs.speaking || speaking.has(vs.userId);
             return `
@@ -752,9 +774,9 @@ export function initServers(opts: ServersOpts): ServersController {
 
       return `
         <div class="srv-ch ${isActive ? 'active' : ''} ${unread > 0 ? 'unread' : ''} ${!isText && voiceUsers.length ? 'voice-live' : ''}"
-             data-ch-open="${esc(ch.id)}" ${topicAttr}>
+             data-ch-open="${esc(ch.id)}" data-ch-type="${ch.type}" ${topicAttr}>
           <span class="srv-ch-ic">${iconSvg(isText ? 'hash' : 'volume', 17)}</span>
-          <span class="srv-ch-name">${esc(ch.name)}</span>
+          <button type="button" class="srv-ch-name" aria-label="${isText ? 'Текстовый' : 'Голосовой'} канал ${esc(ch.name)}" ${isActive ? 'aria-current="true"' : ''}>${esc(ch.name)}</button>
           ${isText && ch.slowmode && ch.slowmode > 0 ? `<span class="srv-ch-slow" title="Медленный режим: ${formatSlowmode(ch.slowmode)}">${iconSvg('clock', 13)}</span>` : ''}
           ${unread > 0 ? `<span class="srv-ch-badge">${unread > 99 ? '99+' : unread}</span>` : ''}
           ${canManageChannels ? `<button type="button" class="srv-ch-edit" data-ch-edit="${esc(ch.id)}" title="Настроить канал">${iconSvg('gear', 14)}</button>` : ''}
@@ -770,8 +792,8 @@ export function initServers(opts: ServersOpts): ServersController {
       return `
         <div class="srv-cat ${collapsed ? 'collapsed' : ''}" data-cat-id="${esc(cat.id)}">
           <div class="srv-cat-head" data-cat-toggle="${esc(cat.id)}">
-            <span class="srv-cat-arrow">${iconSvg('chevDown', 13)}</span>
-            <span class="srv-cat-name">${esc(cat.name)}</span>
+            <span class="srv-cat-arrow">${iconSvg('chevronDown', 13)}</span>
+            <button type="button" class="srv-cat-name" aria-expanded="${!collapsed}">${esc(cat.name)}</button>
             ${canManageChannels ? `
               <span class="srv-cat-acts">
                 <button type="button" class="srv-cat-btn" data-cat-addch="${esc(cat.id)}" title="Создать канал в категории">${iconSvg('plus', 14)}</button>
@@ -786,7 +808,7 @@ export function initServers(opts: ServersOpts): ServersController {
 
     const dropdownHtml = dropdownOpen ? `
       <div class="srv-dropdown" role="menu">
-        ${canInvite ? `<button type="button" class="srv-dd-item accent" data-dd="invite"><span>Пригласить людей</span>${iconSvg('invite', 16)}</button>` : ''}
+        ${canInvite ? `<button type="button" class="srv-dd-item accent" data-dd="invite"><span>Пригласить людей</span>${iconSvg('addFriend', 16)}</button>` : ''}
         ${canSettings ? `<button type="button" class="srv-dd-item" data-dd="settings"><span>Настройки сервера</span>${iconSvg('gear', 16)}</button>` : ''}
         ${canManageChannels ? `<button type="button" class="srv-dd-item" data-dd="newch"><span>Создать канал</span>${iconSvg('plus', 16)}</button>` : ''}
         ${canManageChannels ? `<button type="button" class="srv-dd-item" data-dd="newcat"><span>Создать категорию</span>${iconSvg('folder', 16)}</button>` : ''}
@@ -795,10 +817,10 @@ export function initServers(opts: ServersOpts): ServersController {
 
     container.innerHTML = `
       <div class="srv-sidebar">
-        <div class="srv-header ${dropdownOpen ? 'open' : ''}" data-srv-hdr="1">
+        <button type="button" class="srv-header ${dropdownOpen ? 'open' : ''}" data-srv-hdr="1" aria-expanded="${dropdownOpen}">
           <span class="srv-header-name">${esc(srv.name)}</span>
-          <span class="srv-header-chev">${iconSvg('chevDown', 18)}</span>
-        </div>
+          <span class="srv-header-chev">${iconSvg('chevronDown', 18)}</span>
+        </button>
         ${bannerUrl ? `<div class="srv-banner-strip" style="background-image:url('${esc(bannerUrl)}')"></div>` : ''}
         ${dropdownHtml}
         <div class="srv-channels">
@@ -813,6 +835,7 @@ export function initServers(opts: ServersOpts): ServersController {
         e.stopPropagation();
         dropdownOpen = !dropdownOpen;
         renderSidebar(container);
+        if (e.detail === 0) container.querySelector<HTMLElement>(dropdownOpen ? '[data-dd]' : '[data-srv-hdr]')?.focus();
       };
     }
 
@@ -831,12 +854,13 @@ export function initServers(opts: ServersOpts): ServersController {
     });
 
     container.querySelectorAll<HTMLElement>('[data-cat-toggle]').forEach((el) => {
-      el.onclick = () => {
+      el.onclick = e => {
         const id = el.dataset.catToggle!;
         if (collapsedCats.has(id)) collapsedCats.delete(id);
         else collapsedCats.add(id);
         saveCollapsedCats();
         renderSidebar(container);
+        if (e.detail === 0) container.querySelector<HTMLElement>(`[data-cat-toggle="${CSS.escape(id)}"] .srv-cat-name`)?.focus();
       };
     });
 
@@ -874,16 +898,6 @@ export function initServers(opts: ServersOpts): ServersController {
       };
     });
 
-    if (dropdownOpen) {
-      const closeDd = (e: Event) => {
-        if (!container.contains(e.target as Node)) {
-          dropdownOpen = false;
-          renderSidebar(container);
-          document.removeEventListener('pointerdown', closeDd);
-        }
-      };
-      setTimeout(() => document.addEventListener('pointerdown', closeDd), 0);
-    }
   }
 
   /* ========================================================================
@@ -919,6 +933,8 @@ export function initServers(opts: ServersOpts): ServersController {
 
   function renderMemberList(container: HTMLElement): void {
     memberContainer = container;
+    cancelAnimationFrame(memberFrame);
+    memberFrame = 0;
     bindGlobalKeys();
 
     const srv = getActiveServer();
@@ -933,7 +949,7 @@ export function initServers(opts: ServersOpts): ServersController {
       .sort((a, b) => b.position - a.position);
 
     const isOnline = (m: ServerMember) =>
-      m.online === true || (m.status !== undefined && m.status !== 'offline' && m.status !== 'invisible');
+      m.status ? m.status !== 'offline' && m.status !== 'invisible' : m.online === true;
 
     const groups: Array<{ title: string; color?: string | null; offline?: boolean; list: ServerMember[] }> = [];
     const placed = new Set<number>();
@@ -978,47 +994,58 @@ export function initServers(opts: ServersOpts): ServersController {
               const colorRole = getHighestColorRole(srv, m);
               const avUrl = m.avatar ? resolveImage(m.avatar) : '';
               const statusCls = m.status || (m.online ? 'online' : 'offline');
-              const sub = m.game?.name ? `Играет в ${m.game.name}` : (m.custom && isOnline(m) ? m.custom : '');
+              const sub = isOnline(m) ? (m.game?.name ? `Играет в ${m.game.name}` : m.custom || '') : '';
+              const status = ST_NAME[statusCls as keyof typeof ST_NAME] || ST_NAME.offline;
               return `
                 <div class="srv-mem-row ${g.offline ? 'offline' : ''}" data-mem-id="${uid}">
-                  <span class="srv-mem-av" style="background:${avColor(uid)}">
-                    ${avUrl ? `<img src="${esc(avUrl)}" alt="" draggable="false">` : esc(([...name][0] || '?').toUpperCase())}
-                    <i class="st ${esc(statusCls)}"></i>
-                  </span>
-                  <div class="srv-mem-info">
-                    <div class="srv-mem-name-row">
-                      <span class="srv-mem-name" ${colorRole?.color ? `style="color:${esc(colorRole.color)}"` : ''}>${esc(name)}</span>
-                      ${uid === srv.ownerId ? `<span class="srv-crown" title="Владелец сервера">${iconSvg('crown', 13)}</span>` : ''}
-                    </div>
-                    ${sub ? `<span class="srv-mem-sub">${esc(sub)}</span>` : ''}
-                  </div>
+                  <button type="button" class="srv-mem-profile" aria-label="${esc(name)}, ${esc(status)}" title="${esc(name)} · ${esc(status)}">
+                    <span class="srv-mem-av" style="background:${avColor(uid)}">
+                      ${avUrl ? `<img src="${esc(avUrl)}" alt="" draggable="false">` : esc(([...name][0] || '?').toUpperCase())}
+                      <i class="st ${esc(statusCls)}"></i>
+                    </span>
+                    <span class="srv-mem-info">
+                      <span class="srv-mem-name-row">
+                        <span class="srv-mem-name" ${colorRole?.color ? `style="color:${esc(colorRole.color)}"` : ''}>${esc(name)}</span>
+                        ${uid === srv.ownerId ? `<span class="srv-crown" title="Владелец сервера">${iconSvg('crown', 13)}</span>` : ''}
+                      </span>
+                      ${sub ? `<span class="srv-mem-sub">${esc(sub)}</span>` : ''}
+                    </span>
+                  </button>
                   ${canModAny ? `<button type="button" class="srv-mem-more" data-mem-ctx="${uid}" title="Действия">${iconSvg('more', 15)}</button>` : ''}
                 </div>`;
             }).join('')}
           </div>`).join('')
       : `<div class="srv-empty">Загрузка участников…</div>`;
 
-    container.innerHTML = `<div class="srv-members"><div class="srv-members-scroll">${html}</div></div>`;
-
-    container.querySelectorAll<HTMLElement>('[data-mem-id]').forEach((row) => {
+    const previous = container.querySelector<HTMLElement>('.srv-members-scroll');
+    const same = previous?.dataset.server === srv.id;
+    const offset = same ? previous.scrollTop : 0;
+    const focused = same && previous.contains(document.activeElement) ? document.activeElement : null;
+    const id = focused?.closest<HTMLElement>('[data-mem-id]')?.dataset.memId;
+    container.innerHTML = `<div class="srv-members"><div class="srv-members-scroll" data-server="${esc(srv.id)}">${html}</div></div>`;
+    const list = container.querySelector<HTMLElement>('.srv-members-scroll')!;
+    if (offset) list.scrollTop = offset;
+    if (id) {
+      const action = focused?.matches('[data-mem-ctx]') ? '[data-mem-ctx]' : '.srv-mem-profile';
+      list.querySelector<HTMLElement>(`[data-mem-id="${id}"] ${action}`)?.focus({ preventScroll: true });
+    }
+    list.onclick = e => {
+      const target = e.target as HTMLElement;
+      const row = target.closest<HTMLElement>('[data-mem-id]');
+      if (!row) return;
+      const more = target.closest<HTMLElement>('[data-mem-ctx]');
       const uid = Number(row.dataset.memId);
-      row.onclick = () => {
-        opts.onOpenUserProfile?.(uid, row);
-      };
-      row.oncontextmenu = (e) => {
-        if (!canModAny) return;
-        e.preventDefault();
-        openMemberContextMenu(srv, uid, e.clientX, e.clientY);
-      };
-    });
-
-    container.querySelectorAll<HTMLElement>('[data-mem-ctx]').forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        const rect = btn.getBoundingClientRect();
-        openMemberContextMenu(srv, Number(btn.dataset.memCtx), rect.left - 180, rect.bottom + 4);
-      };
-    });
+      if (more) {
+        const rect = more.getBoundingClientRect();
+        openMemberContextMenu(srv, uid, rect.left - 180, rect.bottom + 4);
+      } else opts.onOpenUserProfile?.(uid, row);
+    };
+    list.oncontextmenu = e => {
+      const row = (e.target as HTMLElement).closest<HTMLElement>('[data-mem-id]');
+      if (!row || !canModAny) return;
+      e.preventDefault();
+      openMemberContextMenu(srv, Number(row.dataset.memId), e.clientX, e.clientY);
+    };
   }
 
   function openMemberContextMenu(srv: Server, uid: number, x: number, y: number): void {
@@ -1089,13 +1116,7 @@ export function initServers(opts: ServersOpts): ServersController {
       await banMember(srv, uid, displayNameOf(member));
     });
 
-    const onOutside = (e: Event) => {
-      if (!el.contains(e.target as Node)) {
-        closeContextMenu();
-        document.removeEventListener('pointerdown', onOutside);
-      }
-    };
-    setTimeout(() => document.addEventListener('pointerdown', onOutside), 0);
+
   }
 
   async function kickMember(srv: Server, uid: number, label: string): Promise<void> {
@@ -1172,7 +1193,7 @@ export function initServers(opts: ServersOpts): ServersController {
           </div>
           <div class="srv-tabs">
             <button type="button" class="srv-tab ${tab === 'create' ? 'active' : ''}" data-tab="create">Создать сервер</button>
-            <button type="button" class="srv-tab ${tab === 'join' ? 'active' : ''}" data-tab="join">Войти по приглашению</button>
+            <button type="button" class="srv-tab ${tab === 'join' ? 'active' : ''}" data-tab="join">По приглашению</button>
           </div>
           ${tab === 'create' ? `
             <form id="srv-create-form" class="srv-modal-body">
@@ -1193,7 +1214,7 @@ export function initServers(opts: ServersOpts): ServersController {
                 <span class="srv-fld-label">Название сервера</span>
                 <input type="text" id="srv-name-in" maxlength="64" placeholder="Мой крутой сервер" value="${esc(serverName)}" required>
               </label>
-              <div class="srv-fld-hint">Автоматически создадутся категории «Текстовые каналы» (#general) и «Голосовые каналы» (General).</div>
+              <div class="srv-fld-hint">На сервере сразу появятся общий чат и голосовой канал.</div>
             </form>
             <div class="srv-modal-foot">
               <button type="button" class="btn sec" data-close="1">Отмена</button>
@@ -1203,7 +1224,7 @@ export function initServers(opts: ServersOpts): ServersController {
             <div class="srv-modal-body">
               <label class="srv-fld">
                 <span class="srv-fld-label">Код или ссылка приглашения</span>
-                <input type="text" id="srv-inv-in" placeholder="Например: aB3xY9 или https://.../invite/aB3xY9" value="${esc(inviteInput)}" spellcheck="false">
+                <input type="text" id="srv-inv-in" placeholder="Вставьте ссылку или код" value="${esc(inviteInput)}" spellcheck="false">
               </label>
               <div id="srv-inv-preview-slot">${renderInvitePreviewHtml()}</div>
             </div>
@@ -1255,6 +1276,7 @@ export function initServers(opts: ServersOpts): ServersController {
           try {
             const res = await req<{ server: any }>('POST', '/api/servers', {
               name,
+              language: 'ru',
               icon: iconDataUrl || undefined,
             });
             const created = normalizeServer(res.server);
@@ -1273,19 +1295,19 @@ export function initServers(opts: ServersOpts): ServersController {
         invIn.oninput = () => {
           inviteInput = invIn.value;
           window.clearTimeout(previewTimer);
+          previewData = null;
+          previewErr = '';
+          updatePreviewSlot();
           const code = extractInviteCode(inviteInput);
-          if (!code) {
-            previewData = null;
-            previewErr = '';
-            updatePreviewSlot();
-            return;
-          }
+          if (!code) return;
           previewTimer = window.setTimeout(async () => {
             try {
               const res = await req<{ invite: ServerInvite; server?: Partial<Server> }>('GET', `/api/invites/${encodeURIComponent(code)}`);
+              if (activeModalEl !== bg || code !== extractInviteCode(inviteInput)) return;
               previewData = res;
               previewErr = '';
             } catch (err) {
+              if (activeModalEl !== bg || code !== extractInviteCode(inviteInput)) return;
               previewData = null;
               previewErr = (err as Error).message || 'Приглашение не найдено или истекло';
             }
@@ -1294,10 +1316,13 @@ export function initServers(opts: ServersOpts): ServersController {
         };
 
         const joinBtn = bg.querySelector<HTMLButtonElement>('#srv-join-btn')!;
+        invIn.onkeydown = e => {
+          if (e.key === 'Enter' && !e.isComposing && !joinBtn.disabled) joinBtn.click();
+        };
         joinBtn.onclick = async () => {
           const code = extractInviteCode(inviteInput);
           if (!code) return;
-          joinBtn.disabled = true;
+          joinBtn.disabled = invIn.disabled = true;
           try {
             const res = await req<{ ok: boolean; server?: any }>('POST', `/api/invites/${encodeURIComponent(code)}/join`, {});
             await loadServers();
@@ -1309,7 +1334,7 @@ export function initServers(opts: ServersOpts): ServersController {
               opts.toast('Вы присоединились по приглашению');
             }
           } catch (err) {
-            joinBtn.disabled = false;
+            joinBtn.disabled = invIn.disabled = false;
             opts.toast(`Не удалось войти: ${(err as Error).message}`);
           }
         };
@@ -1370,7 +1395,7 @@ export function initServers(opts: ServersOpts): ServersController {
         <div class="srv-modal" role="dialog" aria-modal="true">
           <div class="srv-modal-head">
             <h3>Пригласить на «${esc(srv.name)}»</h3>
-            <button type="button" class="ibtn" data-close="1">${iconSvg('close', 20)}</button>
+            <button type="button" class="ibtn" data-close="1" aria-label="Закрыть">${iconSvg('close', 20)}</button>
           </div>
           <div class="srv-modal-body">
             ${latestCode ? `
@@ -1408,7 +1433,7 @@ export function initServers(opts: ServersOpts): ServersController {
               </label>
             </div>
             <div>
-              <button type="button" class="btn" id="srv-inv-gen" style="width:100%">Создать новую ссылку-приглашение</button>
+              <button type="button" class="btn" id="srv-inv-gen" style="width:100%">Создать приглашение</button>
             </div>
             <div class="srv-fld">
               <span class="srv-fld-label">Активные приглашения (${invites.length})</span>
@@ -1481,6 +1506,7 @@ export function initServers(opts: ServersOpts): ServersController {
     };
 
     const copyInvite = (code: string) => {
+      if (!navigator.clipboard?.writeText) return opts.toast('Скопируйте код из поля приглашения.');
       navigator.clipboard.writeText(code).then(
         () => opts.toast(`Код приглашения ${code} скопирован`),
         () => opts.toast('Не удалось скопировать код'),
@@ -1526,7 +1552,7 @@ export function initServers(opts: ServersOpts): ServersController {
         <div class="srv-modal" role="dialog" aria-modal="true">
           <div class="srv-modal-head">
             <h3>${isEdit ? 'Настроить канал' : 'Создать канал'}</h3>
-            <button type="button" class="ibtn" data-close="1">${iconSvg('close', 20)}</button>
+            <button type="button" class="ibtn" data-close="1" aria-label="Закрыть">${iconSvg('close', 20)}</button>
           </div>
           <form id="srv-ch-form" class="srv-modal-body">
             ${!isEdit ? `
@@ -1560,7 +1586,7 @@ export function initServers(opts: ServersOpts): ServersController {
                 <textarea id="srv-ch-topic" maxlength="256" placeholder="О чём этот канал…">${esc(chTopic)}</textarea>
               </label>
               <label class="srv-fld">
-                <span class="srv-fld-label">Медленный режим (Slowmode)</span>
+                <span class="srv-fld-label">Медленный режим</span>
                 <select id="srv-ch-slow">
                   ${SLOWMODE_OPTIONS.map((o) => `<option value="${o.value}" ${chSlowmode === o.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
                 </select>
@@ -1665,7 +1691,7 @@ export function initServers(opts: ServersOpts): ServersController {
       <div class="srv-modal" role="dialog" aria-modal="true">
         <div class="srv-modal-head">
           <h3>${isEdit ? 'Редактировать категорию' : 'Создать категорию'}</h3>
-          <button type="button" class="ibtn" data-close="1">${iconSvg('close', 20)}</button>
+          <button type="button" class="ibtn" data-close="1" aria-label="Закрыть">${iconSvg('close', 20)}</button>
         </div>
         <form id="srv-cat-form" class="srv-modal-body">
           <label class="srv-fld">
@@ -1764,7 +1790,7 @@ export function initServers(opts: ServersOpts): ServersController {
     const loadTabData = async (t: SettingsTab) => {
       if (t === 'members' && !srv.members) {
         await loadMembers(srv.id);
-        if (activeModalEl === root) render();
+        if (activeModalEl === root && tab === t) render();
       } else if (t === 'bans' && bans === null) {
         try {
           const res = await req<{ bans: ServerBan[] }>('GET', `/api/servers/${encodeURIComponent(srv.id)}/bans`);
@@ -1772,7 +1798,7 @@ export function initServers(opts: ServersOpts): ServersController {
         } catch {
           bans = [];
         }
-        if (activeModalEl === root) render();
+        if (activeModalEl === root && tab === t) render();
       } else if (t === 'audit' && auditLogs === null) {
         try {
           const res = await req<{ logs: AuditLogEntry[] }>('GET', `/api/servers/${encodeURIComponent(srv.id)}/audit`);
@@ -1780,7 +1806,7 @@ export function initServers(opts: ServersOpts): ServersController {
         } catch {
           auditLogs = [];
         }
-        if (activeModalEl === root) render();
+        if (activeModalEl === root && tab === t) render();
       }
     };
 
@@ -1873,7 +1899,7 @@ export function initServers(opts: ServersOpts): ServersController {
 
               <label class="switch-row">
                 <div>
-                  <b>Отображать участников отдельно (Hoist)</b>
+                  <b>Отображать участников отдельно</b>
                   <span>Участники с этой ролью будут выделены в отдельную группу в списке справа.</span>
                 </div>
                 <input type="checkbox" class="switch" id="role-hoist" ${cur.hoist ? 'checked' : ''} ${!canManageRoles || cur.isDefault || cur.name === '@everyone' ? 'disabled' : ''}>
@@ -1965,9 +1991,9 @@ export function initServers(opts: ServersOpts): ServersController {
     };
 
     const renderBansTab = (): string => {
-      if (bans === null) return `<h2>Баны</h2><div class="srv-empty">Загрузка списка банов…</div>`;
+      if (bans === null) return `<h2>Блокировки</h2><div class="srv-empty">Загрузка списка блокировок…</div>`;
       return `
-        <h2>Баны (${bans.length})</h2>
+        <h2>Блокировки (${bans.length})</h2>
         <div class="srv-set-list">
           ${bans.length ? bans.map((b) => `
             <div class="srv-set-member">
@@ -1976,31 +2002,32 @@ export function initServers(opts: ServersOpts): ServersController {
                   ${b.avatar ? `<img src="${esc(resolveImage(b.avatar))}" alt="">` : esc(([...(b.display || b.username || '?')][0] || '?').toUpperCase())}
                 </span>
                 <div>
-                  <b>${esc(b.display || b.username || `User #${b.userId}`)}</b>
+                  <b>${esc(b.display || b.username || `Участник ${b.userId}`)}</b>
                   <small>${b.reason ? `Причина: ${esc(b.reason)}` : 'Причина не указана'}</small>
                 </div>
               </div>
               ${canBan ? `<button type="button" class="btn sm sec" data-unban="${b.userId}">Разбанить</button>` : ''}
-            </div>`).join('') : `<div class="srv-empty">Список банов пуст</div>`}
+            </div>`).join('') : `<div class="srv-empty">Нет заблокированных участников</div>`}
         </div>`;
     };
 
     const renderAuditTab = (): string => {
-      if (auditLogs === null) return `<h2>Журнал аудита</h2><div class="srv-empty">Загрузка журнала…</div>`;
+      if (auditLogs === null) return `<h2>Журнал действий</h2><div class="srv-empty">Загрузка журнала…</div>`;
       return `
-        <h2>Журнал аудита</h2>
+        <h2>Журнал действий</h2>
         <div class="srv-set-list">
           ${auditLogs.length ? auditLogs.map((l) => {
-            const actorLabel = l.actorName || ((l.actor ?? l.actorId) ? `User #${l.actor ?? l.actorId}` : 'Система');
-            const targetLabel = l.targetName || (l.target != null ? String(l.target) : '');
-            const detailsStr = typeof l.details === 'string'
-              ? l.details
-              : (l.details && typeof l.details === 'object' ? JSON.stringify(l.details) : '');
+            const actorLabel = l.actorName || ((l.actor ?? l.actorId) ? `Участник ${l.actor ?? l.actorId}` : 'Система');
+            const details = l.details && typeof l.details === 'object' ? l.details : {};
+            const target = srv.members?.find(m => memberIdOf(m) === Number(l.target));
+            const targetLabel = l.targetName || String(details.name || (target ? displayNameOf(target) :
+              l.action.startsWith('member_') ? 'Участник ' + (l.target || '') : ''));
+            const detailsStr = details.reason ? String(details.reason) : details.topic ? String(details.topic) : '';
             return `
             <div class="srv-audit-row">
               <div class="srv-audit-main">
                 <b>${esc(actorLabel)}</b>
-                <span class="srv-audit-action">${esc(l.action)}</span>
+                <span class="srv-audit-action">${esc(auditLabels[l.action] || 'Изменение сервера')}</span>
                 ${targetLabel ? `<b>${esc(targetLabel)}</b>` : ''}
                 ${detailsStr ? `<div class="srv-fld-hint">${esc(detailsStr)}</div>` : ''}
               </div>
@@ -2020,12 +2047,10 @@ export function initServers(opts: ServersOpts): ServersController {
       root.innerHTML = `
         <nav class="srv-set-nav">
           <div class="srv-set-title">${esc(srv.name)}</div>
-          <button type="button" class="srv-set-tab ${tab === 'overview' ? 'active' : ''}" data-stab="overview">Обзор</button>
-          <button type="button" class="srv-set-tab ${tab === 'roles' ? 'active' : ''}" data-stab="roles">Роли</button>
-          <button type="button" class="srv-set-tab ${tab === 'members' ? 'active' : ''}" data-stab="members">Участники</button>
-          <button type="button" class="srv-set-tab ${tab === 'bans' ? 'active' : ''}" data-stab="bans">Баны</button>
-          <button type="button" class="srv-set-tab ${tab === 'audit' ? 'active' : ''}" data-stab="audit">Журнал аудита</button>
-          ${isOwner ? `<div class="srv-set-sep"></div><button type="button" class="srv-set-tab danger" data-sdel="1">Удалить сервер</button>` : ''}
+          <select class="srv-section" aria-label="Раздел настроек сервера">
+            ${settingsSections.map(([id, title]) => `<option value="${id}" ${tab === id ? 'selected' : ''}>${title}</option>`).join('')}
+          </select>
+          ${settingsSections.map(([id, title]) => `<button type="button" class="srv-set-tab ${tab === id ? 'active' : ''}" data-stab="${id}" aria-current="${tab === id ? 'page' : 'false'}">${title}</button>`).join('')}
         </nav>
         <div class="srv-set-main">
           <div class="srv-set-content">${bodyHtml}</div>
@@ -2036,6 +2061,13 @@ export function initServers(opts: ServersOpts): ServersController {
         </div>`;
 
       root.querySelector<HTMLElement>('[data-sclose]')!.onclick = () => closeModal();
+      const section = root.querySelector<HTMLSelectElement>('.srv-section')!;
+      section.onchange = () => {
+        tab = section.value as SettingsTab;
+        render();
+        root.querySelector<HTMLSelectElement>('.srv-section')?.focus({ preventScroll: true });
+        void loadTabData(tab);
+      };
       root.querySelectorAll<HTMLElement>('[data-stab]').forEach((b) => {
         b.onclick = () => {
           tab = b.dataset.stab as SettingsTab;
@@ -2057,8 +2089,6 @@ export function initServers(opts: ServersOpts): ServersController {
           opts.toast(`Ошибка удаления: ${(err as Error).message}`);
         }
       };
-
-      root.querySelector<HTMLElement>('[data-sdel]')?.addEventListener('click', () => { void doDeleteServer(); });
 
       if (tab === 'overview') {
         const nameIn = root.querySelector<HTMLInputElement>('#ov-name')!;
@@ -2093,6 +2123,11 @@ export function initServers(opts: ServersOpts): ServersController {
             srv.description = res.server.description ?? ovDesc.trim();
             srv.icon = res.server.icon ?? (ovIcon || null);
             srv.banner = res.server.banner ?? (ovBanner || null);
+            // Reuse the compact URLs on later saves instead of uploading the same image again.
+            ovIcon = srv.icon || '';
+            ovBanner = srv.banner || '';
+            ovName = srv.name;
+            ovDesc = srv.description || '';
             refreshAllViews();
             opts.toast('Настройки сервера сохранены');
             render();
@@ -2114,7 +2149,7 @@ export function initServers(opts: ServersOpts): ServersController {
               permissions: PERMS.SEND_MESSAGES | PERMS.CREATE_INVITE,
               hoist: false,
             });
-            srv.roles.push(res.role);
+            if (!srv.roles.some(r => r.id === res.role.id)) srv.roles.push(res.role);
             selectedRoleId = res.role.id;
             refreshAllViews();
             render();
@@ -2225,7 +2260,7 @@ export function initServers(opts: ServersOpts): ServersController {
           btn.onclick = async () => {
             const uid = Number(btn.dataset.setKick);
             const m = srv.members?.find((x) => memberIdOf(x) === uid);
-            await kickMember(srv, uid, m ? displayNameOf(m) : `User #${uid}`);
+            await kickMember(srv, uid, m ? displayNameOf(m) : `Участник ${uid}`);
             render();
           };
         });
@@ -2233,7 +2268,7 @@ export function initServers(opts: ServersOpts): ServersController {
           btn.onclick = async () => {
             const uid = Number(btn.dataset.setBan);
             const m = srv.members?.find((x) => memberIdOf(x) === uid);
-            await banMember(srv, uid, m ? displayNameOf(m) : `User #${uid}`);
+            await banMember(srv, uid, m ? displayNameOf(m) : `Участник ${uid}`);
             bans = null;
             render();
           };
@@ -2386,20 +2421,17 @@ export function initServers(opts: ServersOpts): ServersController {
             const next = srv.channels.find((c) => c.type === 'text') ?? null;
             activeChannelId = next?.id ?? null;
             if (next) opts.onSelectChannel?.(srv, next);
+            else opts.onOpenServer?.(srv);
           }
           refreshAllViews();
         }
         break;
       }
       case 'channel_message': {
-        const chId = String(ev.channelId || (ev.message as any)?.channel || '');
-        const msg = ev.message || ev;
+        const msg = ev.msg || ev.message || ev;
+        const chId = String(ev.channelId || ev.channel || (msg as any)?.channel || '');
         if (chId) {
-          const senderId = Number((msg as any)?.sender ?? 0);
-          if (chId !== activeChannelId && senderId !== opts.me()?.id) {
-            channelUnread.set(chId, (channelUnread.get(chId) || 0) + 1);
-            refreshAllViews();
-          }
+          // The common message handler accounts for hidden, covered and scrolled chats.
           opts.onChannelMessage?.(chId, msg);
         }
         break;
@@ -2414,8 +2446,10 @@ export function initServers(opts: ServersOpts): ServersController {
             const idx = srv.roles.findIndex((r) => r.id === role.id);
             if (idx >= 0) srv.roles[idx] = role;
             else srv.roles.push(role);
-          } else if (ev.deletedRoleId) {
-            srv.roles = srv.roles.filter((r) => r.id !== String(ev.deletedRoleId));
+          } else if (ev.deletedRoleId || (ev.action === 'deleted' && ev.roleId)) {
+            const removed = String(ev.deletedRoleId ?? ev.roleId);
+            srv.roles = srv.roles.filter(r => r.id !== removed);
+            for (const member of srv.members || []) member.roleIds = member.roleIds?.filter(id => id !== removed);
           }
           if (ev.userId && Array.isArray(ev.roleIds) && srv.members) {
             const m = srv.members.find((x) => memberIdOf(x) === Number(ev.userId));
@@ -2463,6 +2497,7 @@ export function initServers(opts: ServersOpts): ServersController {
   return {
     loadServers,
     loadMembers,
+    updateMember,
     reset,
     getServers: () => servers,
     getServer,
@@ -2475,6 +2510,7 @@ export function initServers(opts: ServersOpts): ServersController {
     selectServer,
     selectChannel,
     markChannelRead,
+    setUnread: (id, count) => { if (count) channelUnread.set(id, count); else channelUnread.delete(id); },
     getChannelUnread,
     getServerUnread,
     can,

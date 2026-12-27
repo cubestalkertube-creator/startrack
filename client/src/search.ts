@@ -51,11 +51,11 @@ const FILE_SVG =
   '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
 
 const FILTER_CHIPS: { key: string; label: string; token: string }[] = [
-  { key: 'from', label: 'from:', token: 'from:' },
-  { key: 'has:file', label: 'has:file', token: 'has:file' },
-  { key: 'has:image', label: 'has:image', token: 'has:image' },
-  { key: 'has:voice', label: 'has:voice', token: 'has:voice' },
-  { key: 'has:link', label: 'has:link', token: 'has:link' },
+  { key: 'from', label: 'От кого', token: 'from:' },
+  { key: 'has:file', label: 'Файлы', token: 'has:file' },
+  { key: 'has:image', label: 'Фото', token: 'has:image' },
+  { key: 'has:voice', label: 'Голосовые', token: 'has:voice' },
+  { key: 'has:link', label: 'Ссылки', token: 'has:link' },
 ];
 
 const esc = (s: string): string =>
@@ -148,6 +148,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
   let resultsEl: HTMLElement | null = null;
 
   let isOpen = false;
+  let mountedFor = '';
   let reqSeq = 0;
   let debounceTimer = 0;
   let loadedMessages: SearchMessage[] = [];
@@ -207,6 +208,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
 
   const openDropdown = () => {
     if (!boxEl || dropdownEl) return;
+    wrapEl?.classList.add('searching');
     const dd = document.createElement('div');
     dd.className = 'srch-dropdown';
     dd.setAttribute('role', 'listbox');
@@ -224,7 +226,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
 
     const r = boxEl.getBoundingClientRect();
     const left = Math.max(8, Math.min(r.right - dd.offsetWidth, window.innerWidth - dd.offsetWidth - 8));
-    const top = Math.min(r.bottom + 6, window.innerHeight - dd.offsetHeight - 8);
+    const top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - dd.offsetHeight - 8));
     dd.style.left = `${left}px`;
     dd.style.top = `${top}px`;
 
@@ -343,7 +345,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
       const res = await opts.api(`/api/messages/search?${params.toString()}`);
       if (mySeq !== reqSeq) return;
       const page: SearchMessage[] = Array.isArray(res?.messages) ? res.messages : [];
-      totalHits = typeof res?.total === 'number' ? res.total : loadedMessages.length + page.length;
+      if (!before) totalHits = typeof res?.total === 'number' ? res.total : page.length;
       loadedMessages = before ? [...loadedMessages, ...page] : page;
       renderResults(Boolean(before));
     } catch (err) {
@@ -360,6 +362,9 @@ export function initSearch(opts: SearchOptions): SearchApi {
 
   const close = (): void => {
     isOpen = false;
+    ++reqSeq;
+    window.clearTimeout(debounceTimer);
+    wrapEl?.classList.remove('searching');
     closeDropdown();
     panelEl?.classList.remove('open');
   };
@@ -375,6 +380,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
 
   const focus = (): void => {
     if (!inputEl) return;
+    wrapEl?.classList.add('searching');
     inputEl.focus();
     inputEl.select();
     openDropdown();
@@ -384,6 +390,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
     const t = ev.target as Node | null;
     if (dropdownEl && t && !dropdownEl.contains(t) && !wrapEl?.contains(t)) {
       closeDropdown();
+      if (!isOpen) wrapEl?.classList.remove('searching');
     }
   };
 
@@ -398,8 +405,8 @@ export function initSearch(opts: SearchOptions): SearchApi {
   };
 
   const destroy = (): void => {
-    window.clearTimeout(debounceTimer);
-    closeDropdown();
+    close();
+    mountedFor = '';
     document.removeEventListener('mousedown', onDocMouseDown, true);
     document.removeEventListener('keydown', onDocKeyDown, true);
     wrapEl?.remove();
@@ -416,17 +423,24 @@ export function initSearch(opts: SearchOptions): SearchApi {
   };
 
   const mount = (topbarContainer: HTMLElement, panelContainer?: HTMLElement | null): void => {
+    const target = JSON.stringify(opts.getTarget?.());
+    if (target === mountedFor && wrapEl && panelEl?.isConnected) {
+      topbarContainer.append(wrapEl);
+      return;
+    }
     destroy();
-
+    mountedFor = target;
     const wrap = document.createElement('div');
     wrap.className = 'srch-wrap';
     wrap.innerHTML = `
       <div class="srch-box">
         <span class="srch-ic">${SEARCH_SVG}</span>
-        <input type="text" class="srch-input" placeholder="Поиск" autocomplete="off" spellcheck="false" aria-label="Поиск сообщений">
+        <input type="text" class="srch-input" placeholder="Поиск" enterkeyhint="search" autocomplete="off" spellcheck="false" aria-label="Поиск сообщений">
         <button type="button" class="srch-clear" hidden title="Очистить" aria-label="Очистить поиск">${CLOSE_SVG}</button>
       </div>
+      <button type="button" class="srch-cancel" aria-label="Закрыть поиск">${CLOSE_SVG}</button>
     `;
+    wrap.querySelector('.srch-cancel')?.addEventListener('click', close);
     topbarContainer.appendChild(wrap);
 
     const panel = document.createElement('aside');
@@ -468,7 +482,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
     });
 
     inputEl.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') {
+      if (ev.key === 'Enter' && !ev.isComposing) {
         ev.preventDefault();
         window.clearTimeout(debounceTimer);
         void runSearch();
@@ -510,6 +524,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
       if (jumpBtn) {
         const msgId = jumpBtn.dataset.srchJump!;
         const msg = loadedMessages.find((m) => String(m.id) === msgId);
+        close();
         if (opts.jumpToMessage && msg) {
           opts.jumpToMessage(msgId, msg);
         } else {
@@ -523,7 +538,7 @@ export function initSearch(opts: SearchOptions): SearchApi {
         moreBtn.disabled = true;
         moreBtn.textContent = 'Загрузка…';
         const last = loadedMessages[loadedMessages.length - 1];
-        void fetchPage(last.created || last.id);
+        void fetchPage(last.id);
       }
     });
 

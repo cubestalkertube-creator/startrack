@@ -607,7 +607,17 @@
   transition: background 0.1s;
 }
 
-.srv-mem-row:hover {
+.srv-mem-profile {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  border-radius: 6px;
+}
+
+.srv-mem-row:hover, .srv-mem-row:focus-within {
   background: var(--hover);
 }
 
@@ -615,7 +625,7 @@
   opacity: 0.5;
 }
 
-.srv-mem-row.offline:hover {
+.srv-mem-row.offline:is(:hover, :focus-within) {
   opacity: 0.88;
 }
 
@@ -631,6 +641,16 @@
   display: grid;
   place-items: center;
   flex: none;
+}
+
+.srv-mem-av .st {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  box-shadow: 0 0 0 2px var(--ring);
+  pointer-events: none;
 }
 
 .srv-mem-av img {
@@ -690,8 +710,12 @@
   flex: none;
 }
 
-.srv-mem-row:hover .srv-mem-more {
+.srv-mem-row:is(:hover, :focus-within) .srv-mem-more {
   opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .srv-mem-more { opacity: 1; width: 34px; height: 34px; }
 }
 
 .srv-mem-more:hover {
@@ -1549,43 +1573,98 @@
 }
 
 /* Responsive adjustments */
-@media (max-width: 760px) {
-  .srv-settings {
-    flex-direction: column;
-  }
+/* Keep long community names, roles and action buttons inside the dialog. */
+.srv-modal-bg {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr);
+  padding: max(12px,var(--safe-t)) 12px max(12px,var(--safe-b));
+}
+.srv-modal { min-width: 0; max-height: 100%; border-radius: 16px; }
+.srv-modal-head, .srv-tabs, .srv-modal-foot { flex: none; }
+.srv-modal-head h3 { overflow-wrap: anywhere; }
+.srv-modal-body, .srv-set-main { min-height: 0; overscroll-behavior: contain; }
+.srv-modal-body > *, .srv-fld, .srv-icon-acts, .srv-inv-row-info,
+.srv-set-content, .srv-role-editor, .srv-perm-list, .srv-perm-row > div, .srv-roles-list,
+.srv-audit-main, .srv-set-member-id > div, .srv-type-card > div { min-width: 0; overflow-wrap: anywhere; }
+.srv-modal-body > * { flex-shrink: 0; }
+.srv-modal-bg :is(input,select,textarea), .srv-settings :is(input,select,textarea) { min-width: 0; max-width: 100%; }
+.srv-modal .btn, .srv-set-main .btn { white-space: normal; min-height: 38px; height: auto; padding-block: 8px; }
+.srv-modal .btn.sm, .srv-set-main .btn.sm { min-height: 34px; padding-block: 6px; }
+.srv-inv-code-box input { flex: 1 1 70px; width: 0; }
+.srv-inv-code-box .btn { flex: none; }
+.srv-inv-row { gap: 4px; flex-shrink: 0; }
+.srv-inv-row > button { flex: none; }
+.srv-inv-row-meta { white-space: normal; }
+.srv-icon-btns, .srv-modal-foot, .srv-danger-zone { flex-wrap: wrap; }
+.srv-set-close { margin-right: 18px; }
+.srv-section { display: none; }
+.srv-set-tab { height: 42px; border-radius: 9px; }
+.srv-set-tab.active { color: var(--brand-ink); }
+.srv-role-add-sel { height: 35px; min-width: 0; max-width: 100%; border-radius: 9px; }
+.srv-role-chip, .srv-set-member-id { max-width: 100%; overflow-wrap: anywhere; }
+.srv-role-chips { overflow: hidden; }
+.srv-set-content { height: fit-content; }
+.srv-perm-row { gap: 12px; }
+.srv-role-item { min-height: 38px; flex: none; }
+.srv-roles-list { max-height: min(52vh,440px); overflow-y: auto; }
+.srv-perm-row b { overflow-wrap: anywhere; }
+.srv-set-main .srv-danger-zone .btn { flex: none; }
+.srv-audit-action { font-size: 12px; font-weight: 550; }
+.srv-settings { padding-top: var(--safe-t); }
+@media (max-width: 1060px) {
+  .srv-set-nav { width: 195px; }
+  .srv-set-content { padding: 26px 20px 48px; }
+  .srv-roles-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+@media (max-width: 900px), (max-width: 1000px) and (max-height: 520px) {
+  .srv-settings { flex-direction: column; }
   .srv-set-nav {
-    width: 100%;
-    flex-direction: row;
-    align-items: center;
-    padding: 10px 48px 10px 12px;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    overflow-x: auto;
+    width: 100%; flex-flow: row nowrap; align-items: center; min-width: 0;
+    padding: 10px 62px 10px 14px;
+    border-right: 0; border-bottom: 1px solid var(--line);
   }
-  .srv-set-title,
-  .srv-set-sep {
-    display: none;
+  .srv-set-nav > :is(.srv-set-title, .srv-set-tab, .srv-set-sep) { display: none; }
+  .srv-section {
+    display: block; width: 100%; height: 40px; padding: 0 10px; font-size: 16px;
+    border-radius: 10px; background: var(--card); border: 1px solid var(--line2); color: var(--head);
   }
-  .srv-set-tab {
-    width: auto;
-    white-space: nowrap;
-    flex: none;
-  }
-  .srv-set-content {
-    padding: 20px 16px 48px;
-  }
-  .srv-set-close {
-    position: fixed;
-    top: 8px;
-    right: 10px;
-    margin: 0;
-  }
-  .srv-set-close span {
-    display: none;
-  }
-  .srv-roles-layout {
-    grid-template-columns: 1fr;
-  }
+  .srv-set-content { padding: 20px 16px calc(40px + var(--safe-b)); }
+  .srv-set-close { position: fixed; top: calc(10px + var(--safe-t)); right: 10px; margin: 0; }
+  .srv-set-close > span:last-child { display: none; }
+  .srv-set-close-circle { width: 40px; height: 40px; background: var(--card); border: none; border-radius: 10px; color: var(--head); }
+}
+@media (max-width: 530px) {
+  .srv-modal-head { padding: 13px 14px 10px; }
+  .srv-modal-head h3 { font-size: 17px; }
+  .srv-tabs { padding: 0 14px 12px; gap: 4px; }
+  .srv-tab { font-size: 13px; min-height: 40px; padding: 6px; white-space: normal; height: auto; }
+  .srv-modal-body { padding: 6px 14px 14px; gap: 12px; }
+  .srv-modal-foot { padding: 10px 14px; gap: 7px; }
+  .srv-modal-foot .btn { padding-inline: 12px; }
+  .srv-modal-foot:has(.red) { display: grid; grid-template-columns: 1fr 1fr; }
+  .srv-modal-foot:has(.red) .red { grid-column: 1/-1; width: 100%; }
+  .srv-type-grid { grid-template-columns: minmax(0,1fr); }
+  .srv-type-card { flex-direction: row; text-align: left; padding: 10px; }
+  .srv-type-card > div { flex: 1; }
+  .srv-icon-pick { gap: 12px; }
+  .srv-icon-preview { width: 66px; height: 66px; }
+  .srv-icon-btns { gap: 6px; }
+  .srv-inv-code-box .btn { padding-inline: 8px; }
+  .srv-inv-code-box { padding: 6px; }
+  .srv-modal-body .grid2 { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .srv-role-editor { padding: 12px; }
+  .srv-set-member-id, .srv-set-member .srv-role-chips { flex: 1 1 100%; }
+  .srv-audit-row { flex-direction: column; gap: 6px; }
+  .srv-roles-list { max-height: 220px; }
+  .srv-fld-label { white-space: normal; }
+}
+@media (pointer: coarse) {
+  .srv-cat-acts, .srv-ch-edit, .srv-mem-more { opacity: 1; }
+  .srv-cat-head { min-height: 36px; }
+  .srv-channels .srv-ch, .srv-mem-row { min-height: 44px; }
+  .srv-cat-btn, .srv-ch-edit, .srv-mem-more { width: 32px; height: 34px; }
+  .srv-role-chip button { min-height: 24px; min-width: 22px; }
+  .srv-modal :is(input[type=text],textarea,select), .srv-settings :is(input[type=text],textarea,select) { font-size: 16px; }
 }
 
 /* Vice City theme accents */
@@ -1602,3 +1681,10 @@
 :root[data-theme="vice-city"] .srv-rail-item.active .srv-rail-btn {
   background: var(--vice-action);
 }
+
+.srv-header, .srv-cat-name, .srv-ch-name { text-align: left; }
+.srv-cat-name { color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; }
+.srv-ch-name { color: inherit; align-self: stretch; }
+.srv-ch:focus-within .srv-ch-edit { display: grid; }
+.srv-cat-head:focus-within .srv-cat-acts { opacity: 1; }
+.srv-header:focus-visible, .srv-ch-name:focus-visible { outline-offset: -2px; }

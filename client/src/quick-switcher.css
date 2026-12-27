@@ -1,7 +1,14 @@
 /* Quick Switcher (Ctrl+K) & Keyboard Shortcuts Cheatsheet (Ctrl+/) */
 
-.qs-overlay {
+dialog.qs-overlay[open] {
   position: fixed;
+  margin: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  border: none;
+  color: var(--text);
   inset: 0;
   z-index: 950;
   background: rgba(0, 0, 0, 0.62);
@@ -10,7 +17,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: 12vh 16px 24px;
+  padding: max(9dvh, var(--safe-t)) 16px max(16px, var(--safe-b));
   animation: qs-fade 0.12s ease-out;
 }
 
@@ -29,7 +36,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: 74vh;
+  max-height: 78dvh;
   animation: qs-pop 0.14s ease-out;
 }
 
@@ -38,14 +45,18 @@
   to { transform: translateY(0) scale(1); opacity: 1; }
 }
 
+.qs-overlay::backdrop { background: transparent; }
 .qs-input-wrap {
-  padding: 16px 16px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
   border-bottom: 1px solid var(--line);
 }
 
 .qs-input {
   width: 100%;
-  height: 48px;
+  height: 44px;
   padding: 0 14px;
   border-radius: 8px;
   background: var(--deep);
@@ -78,6 +89,7 @@
 }
 
 .qs-item {
+  flex: none;
   width: 100%;
   display: flex;
   align-items: center;
@@ -215,7 +227,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: 80vh;
+  max-height: 80dvh;
   animation: qs-pop 0.14s ease-out;
 }
 
@@ -234,8 +246,9 @@
 }
 
 .ks-close {
-  width: 30px;
-  height: 30px;
+  flex: none;
+  width: 38px;
+  height: 38px;
   border-radius: 8px;
   display: grid;
   place-items: center;
@@ -252,6 +265,7 @@
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-height: 0;
   gap: 10px 20px;
 }
 
@@ -282,4 +296,19 @@
   align-items: center;
   gap: 4px;
   flex: none;
+}
+
+@media (max-width: 600px), (max-height: 420px) {
+  dialog.qs-overlay[open] { padding: max(10px, var(--safe-t)) 10px max(10px, var(--safe-b)); }
+  .qs-modal, .ks-modal { max-height: 100%; }
+  .qs-foot span:first-child { display: none; }
+  .qs-foot { justify-content: center; padding-inline: 6px; }
+  .qs-input-wrap, .ks-grid, .ks-head { padding: 8px; }
+  .qs-item { gap: 7px; }
+  .qs-meta { flex-direction: column; align-items: stretch; gap: 3px; }
+  .ks-grid { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .ks-row { flex-wrap: wrap; }
+}
+@media (max-height: 300px) {
+  .qs-foot { display: none; }
 }

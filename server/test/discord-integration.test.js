@@ -145,6 +145,29 @@ test('end-to-end Discord-like backend integration: servers, roles, invites, extr
   assert.equal(joined.server.id, server.id);
   await waitForEvent(wsAlice.events, (e) => e.type === 'server_member_join' && e.serverId === server.id);
 
+  // A shared server gives members public presence updates without giving them DM rights.
+  const visitor = await register('visitor');
+  await ok('POST', visitor, `/api/invites/${invite.code}/join`);
+  const outside = await connectWs(charlie);
+  const joinedPresence = await connectWs(visitor);
+  const presenceOf = e => e.type === 'presence' && e.userId === visitor.user.id;
+  await waitForEvent(wsAlice.events, e => presenceOf(e) && e.status === 'online');
+  assert.equal((await req('POST', visitor.token, '/api/dm/messages', { peer: alice.user.id, text: 'hello' })).status, 403);
+  await ok('POST', visitor, '/api/me/status', { status: 'invisible' });
+  await waitForEvent(wsAlice.events, e => presenceOf(e) && !e.online && e.status === 'offline');
+  await ok('POST', visitor, `/api/servers/${server.id}/leave`);
+  await ok('POST', visitor, '/api/me/status', { status: 'dnd' });
+  await waitForEvent(joinedPresence.events, e => e.type === 'me' && e.user.status === 'dnd');
+  // A ping on each socket acts as a barrier after the last update.
+  for (const sock of [wsAlice, outside]) {
+    sock.ws.send(JSON.stringify({ type: 'ping', at: 743 }));
+    await waitForEvent(sock.events, e => e.type === 'pong' && e.at === 743);
+  }
+  assert.deepEqual(wsAlice.events.filter(presenceOf).map(e => e.status), ['online', 'offline']);
+  assert.ok(!outside.events.some(presenceOf));
+  joinedPresence.ws.close();
+  outside.ws.close();
+
   // Assign Mod role to bob
   await ok('POST', alice, `/api/servers/${server.id}/members/${bob.user.id}/roles`, { roleIds: [modRole.id] });
   await ok('DELETE', alice, `/api/invites/${invite.code}`);
@@ -198,6 +221,15 @@ test('end-to-end Discord-like backend integration: servers, roles, invites, extr
   assert.ok(decoratedPollMsg.poll);
   assert.equal(decoratedPollMsg.poll.closed, true);
 
+  // Discussion messages share a channel's posting restrictions.
+  const question = { question: 'Удобное время?', options: ['Сейчас', 'Позже'] };
+  assert.equal((await req('POST', bob.token, '/api/polls', { ...question, channel: voiceChan.id })).status, 400);
+  await ok('PATCH', alice, '/api/channels/' + textChan.id, { slowmode: 60 });
+  await ok('POST', bob, '/api/polls', { ...question, channel: textChan.id });
+  assert.equal((await req('POST', bob.token, '/api/channels/' + textChan.id + '/messages', { text: 'next' })).status, 429);
+  assert.equal((await req('POST', bob.token, '/api/polls', { ...question, channel: textChan.id })).status, 429);
+  await ok('PATCH', alice, '/api/channels/' + textChan.id, { slowmode: 0 });
+
   // Forward channel message to DM & check DM decoration
   await ok('POST', alice, '/api/messages/forward', { id: chMsg.id, toPeer: bob.user.id });
   const dmHist = await ok('GET', bob, `/api/dm/messages?peer=${alice.user.id}`);
@@ -217,6 +249,8 @@ test('end-to-end Discord-like backend integration: servers, roles, invites, extr
 
   const forbiddenVoice = await req('POST', charlie.token, '/api/call/token', { channel: voiceChan.id });
   assert.equal(forbiddenVoice.status, 403);
+  assert.equal((await req('POST', bob.token, '/api/call/token', { channel: textChan.id })).status, 403);
+  assert.equal((await req('POST', bob.token, '/api/livekit/token', { room: 'ch_' + textChan.id })).status, 403);
 
   wsBob.ws.send(JSON.stringify({ type: 'voice_join', channelId: voiceChan.id, muted: true }));
   const joinedVoiceEv = await waitForEvent(
